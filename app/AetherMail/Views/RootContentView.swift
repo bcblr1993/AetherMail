@@ -1,0 +1,430 @@
+import AppKit
+import Observation
+import SwiftUI
+
+@MainActor
+@Observable
+public final class AppController {
+    public var coreClient: any CoreClientProtocol
+    public let keychainStore: KeychainStore
+    public let sanitizer: HTMLSanitizer
+    public var isDemoMode: Bool
+
+    public var inboxVM: InboxViewModel
+    public var searchVM: SearchViewModel
+    public var rulesVM: RulesViewModel
+    public var composeVM: ComposeViewModel
+    public var showAddAccountModal: Bool = false
+
+    private var eventLoopTask: Task<Void, Never>?
+
+    public init(seedDemo: Bool = CommandLine.arguments.contains("--seed-demo")) {
+        self.keychainStore = KeychainStore()
+        self.sanitizer = HTMLSanitizer()
+        self.isDemoMode = seedDemo
+
+        let client: any CoreClientProtocol
+        if seedDemo {
+            client = DemoCoreClient()
+        } else {
+            let supportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            let dataDir = supportDir.appendingPathComponent("AetherMail/data", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+            if let live = try? AetherCoreClient(config: CoreConfig(dataDir: dataDir.path, logLevel: "info", enableSearch: true)) {
+                client = live
+            } else {
+                client = DemoCoreClient()
+                self.isDemoMode = true
+            }
+        }
+
+        self.coreClient = client
+        self.inboxVM = InboxViewModel(coreClient: client)
+        self.searchVM = SearchViewModel(coreClient: client)
+        self.rulesVM = RulesViewModel(coreClient: client)
+        self.composeVM = ComposeViewModel(coreClient: client)
+    }
+
+    public func bootstrap() async {
+        NotificationService.shared.configureIfAvailable()
+        await inboxVM.loadInitial()
+        await rulesVM.loadRules()
+        startEventLoop()
+    }
+
+    public func switchToDemoMode() async {
+        let demo = DemoCoreClient()
+        self.coreClient = demo
+        self.isDemoMode = true
+        self.inboxVM = InboxViewModel(coreClient: demo)
+        self.searchVM = SearchViewModel(coreClient: demo)
+        self.rulesVM = RulesViewModel(coreClient: demo)
+        self.composeVM = ComposeViewModel(coreClient: demo)
+        await inboxVM.loadInitial()
+        await rulesVM.loadRules()
+        startEventLoop()
+        inboxVM.toastMessage = "已加载示例数据（Gmail · QQ 邮箱 · Outlook）"
+    }
+
+    public func simulateIncomingMail() async {
+        if !isDemoMode {
+            await switchToDemoMode()
+        }
+        if let demo = coreClient as? DemoCoreClient {
+            await demo.simulateIncomingOtpMail()
+            let events = (try? await demo.pollEvents(maxEvents: 16)) ?? []
+            for ev in events {
+                await handleEvent(ev)
+            }
+            if let firstOtp = inboxVM.messages.first,
+               let ext = inboxVM.extractionsByMessageId[firstOtp.id],
+               case let .otp(otp) = ext.data {
+                inboxVM.toastMessage = "⚡ 后台主动收信：已提取验证码 \(otp.code)"
+                await NotificationService.shared.notifyOtpDetected(
+                    code: otp.code,
+                    serviceName: otp.serviceName,
+                    messageId: firstOtp.id
+                )
+            }
+        }
+    }
+
+    private func startEventLoop() {
+        eventLoopTask?.cancel()
+        let stream = coreClient.eventStream(pollIntervalNanoseconds: 300_000_000)
+        eventLoopTask = Task { [weak self] in
+            for await event in stream {
+                guard let self, !Task.isCancelled else { break }
+                await self.handleEvent(event)
+            }
+        }
+    }
+
+    private func handleEvent(_ event: CoreEvent) async {
+        await inboxVM.handleCoreEvent(event)
+        rulesVM.handleCoreEvent(event)
+        if case let .extractionDetected(messageId, extraction) = event,
+           case let .otp(otp) = extraction.data {
+            await NotificationService.shared.notifyOtpDetected(
+                code: otp.code,
+                serviceName: otp.serviceName,
+                messageId: messageId
+            )
+        }
+    }
+}
+
+struct RootContentView: View {
+    @Bindable var controller: AppController
+    @State private var keyMonitor: Any?
+
+    var body: some View {
+        ZStack {
+            VStack(spacing: 0) {
+                topUnifiedToolbar
+                Divider()
+
+                HSplitView {
+                    SidebarPaneView(
+                        inboxVM: controller.inboxVM,
+                        rulesVM: controller.rulesVM,
+                        onOpenAddAccount: { controller.showAddAccountModal = true }
+                    )
+                    .frame(minWidth: 210, idealWidth: 235, maxWidth: 280)
+
+                    if controller.inboxVM.selectedView == .rules {
+                        RulesWorkspaceView(rulesVM: controller.rulesVM)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        MailListPaneView(inboxVM: controller.inboxVM)
+                            .frame(minWidth: 300, idealWidth: 350, maxWidth: 440)
+
+                        ReadingPaneView(
+                            inboxVM: controller.inboxVM,
+                            coreClient: controller.coreClient,
+                            sanitizer: controller.sanitizer,
+                            onReply: { detail in
+                                controller.composeVM.openReply(to: detail, accounts: controller.inboxVM.accounts)
+                            },
+                            onForward: { detail in
+                                controller.composeVM.openForward(original: detail, accounts: controller.inboxVM.accounts)
+                            },
+                            onOpenAddAccount: { controller.showAddAccountModal = true },
+                            onLoadDemoData: { Task { await controller.switchToDemoMode() } }
+                        )
+                        .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+            }
+
+            if controller.searchVM.isPresented {
+                SearchModalView(
+                    searchVM: controller.searchVM,
+                    accounts: controller.inboxVM.accounts
+                ) { messageId in
+                    if controller.inboxVM.selectedView == .rules {
+                        await controller.inboxVM.selectView(.unified)
+                    }
+                    await controller.inboxVM.selectMessage(id: messageId)
+                }
+            }
+
+            floatingToasts
+        }
+        .frame(minWidth: 1020, minHeight: 660)
+        .sheet(isPresented: $controller.showAddAccountModal) {
+            AddAccountModalView(
+                isPresented: $controller.showAddAccountModal,
+                coreClient: controller.coreClient,
+                keychainStore: controller.keychainStore
+            ) {
+                await controller.inboxVM.loadInitial()
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { controller.composeVM.isPresented },
+            set: { controller.composeVM.isPresented = $0 }
+        )) {
+            ComposeModalView(
+                composeVM: controller.composeVM,
+                keychainStore: controller.keychainStore
+            )
+        }
+        .task {
+            await controller.bootstrap()
+        }
+        .onAppear { installKeyboardMonitor() }
+        .onDisappear { removeKeyboardMonitor() }
+    }
+
+    private var topUnifiedToolbar: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 8) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7)
+                        .fill(Color.accentColor)
+                        .frame(width: 24, height: 24)
+                    Text("A")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                }
+                Text("AetherMail")
+                    .font(.headline)
+                if controller.isDemoMode {
+                    Text("演示模式")
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+
+            Spacer()
+
+            Button {
+                controller.searchVM.open()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.secondary)
+                    Text("极速搜索本地邮件（如：发票、验证码、from:招商银行、顺丰）…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Text("⌘K")
+                        .font(.caption2.monospaced())
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 4))
+                }
+                .padding(.horizontal, 10)
+                .frame(maxWidth: 460, minHeight: 30)
+                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.12)))
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut("k", modifiers: .command)
+
+            Spacer()
+
+            HStack(spacing: 8) {
+                Button {
+                    Task { await controller.simulateIncomingMail() }
+                } label: {
+                    HStack(spacing: 5) {
+                        Circle().fill(.green).frame(width: 7, height: 7)
+                        Text("模拟主动收信")
+                    }
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    controller.composeVM.open(accounts: controller.inboxVM.accounts)
+                } label: {
+                    Label("写邮件", systemImage: "square.and.pencil")
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut("n", modifiers: .command)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(.ultraThinMaterial)
+    }
+
+    @ViewBuilder
+    private var floatingToasts: some View {
+        VStack(alignment: .trailing, spacing: 8) {
+            if controller.composeVM.isPendingUndoSend {
+                HStack(spacing: 12) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("邮件正在发送队列中（\(controller.composeVM.undoRemainingSeconds) 秒内可撤回）")
+                        .font(.caption.weight(.medium))
+                    Button("立即撤回") {
+                        controller.composeVM.cancelUndoSend()
+                        controller.composeVM.isPresented = true
+                        controller.inboxVM.toastMessage = "已撤回发送并恢复草稿"
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.12)))
+                .shadow(radius: 12)
+            }
+
+            if let toast = controller.inboxVM.toastMessage ?? controller.rulesVM.toastMessage {
+                HStack(spacing: 8) {
+                    Circle().fill(.green).frame(width: 7, height: 7)
+                    Text(toast)
+                        .font(.caption.weight(.medium))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.12)))
+                .shadow(radius: 10)
+                .task(id: toast) {
+                    try? await Task.sleep(nanoseconds: 2_600_000_000)
+                    if controller.inboxVM.toastMessage == toast {
+                        controller.inboxVM.toastMessage = nil
+                    }
+                    if controller.rulesVM.toastMessage == toast {
+                        controller.rulesVM.toastMessage = nil
+                    }
+                }
+            }
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+    }
+
+    private func installKeyboardMonitor() {
+        removeKeyboardMonitor()
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            // Esc closes modals
+            if event.keyCode == 53 {
+                if controller.searchVM.isPresented {
+                    controller.searchVM.close()
+                    return nil
+                }
+                return event
+            }
+
+            // Do not intercept typing inside text fields/editors or when modals are open
+            if controller.searchVM.isPresented || controller.composeVM.isPresented || controller.showAddAccountModal {
+                return event
+            }
+            if let responder = NSApp.keyWindow?.firstResponder,
+               responder is NSTextView || responder is NSTextField {
+                return event
+            }
+            if controller.inboxVM.selectedView == .rules {
+                return event
+            }
+
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            guard flags.isEmpty else { return event }
+
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "j":
+                controller.inboxVM.moveSelectionNext()
+                return nil
+            case "k":
+                controller.inboxVM.moveSelectionPrevious()
+                return nil
+            case "e":
+                Task { await controller.inboxVM.archiveSelected() }
+                return nil
+            case "r":
+                if let detail = controller.inboxVM.selectedMessageDetail {
+                    controller.composeVM.openReply(to: detail, accounts: controller.inboxVM.accounts)
+                    return nil
+                }
+                return event
+            default:
+                return event
+            }
+        }
+    }
+
+    private func removeKeyboardMonitor() {
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
+    }
+}
+
+struct MenuBarHelperView: View {
+    let controller: AppController
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        let unreadCount = controller.inboxVM.messages.filter { !$0.isRead }.count
+        let latestOtp = controller.inboxVM.extractionsByMessageId.values.compactMap { ext -> OtpExtraction? in
+            if case let .otp(otp) = ext.data { return otp }
+            return nil
+        }.first
+
+        VStack(alignment: .leading, spacing: 8) {
+            Text("AetherMail 后台收信助手")
+                .font(.headline)
+            Text("未读邮件：\(unreadCount) 封 · 本地索引实时就绪")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if let latestOtp {
+                Divider()
+                Button("复制最新验证码：\(latestOtp.code)") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(latestOtp.code, forType: .string)
+                }
+            }
+
+            Divider()
+
+            Button("打开主窗口") {
+                NSApp.activate(ignoringOtherApps: true)
+                openWindow(id: "main")
+            }
+            Button("写邮件") {
+                NSApp.activate(ignoringOtherApps: true)
+                openWindow(id: "main")
+                controller.composeVM.open(accounts: controller.inboxVM.accounts)
+            }
+            Divider()
+            Button("退出 AetherMail") {
+                NSApplication.shared.terminate(nil)
+            }
+        }
+        .padding(12)
+        .frame(width: 260)
+    }
+}

@@ -1,0 +1,609 @@
+use std::time::Duration;
+
+use aethermail_types::{
+    AccountConfig, CoreError, CoreEvent, CoreResult, CredentialPayload, EmailAddress, Folder,
+    FolderRole, MessageMutation, ProviderKind, ProviderPreset, ServerEndpoint, SyncOutcome,
+    SyncPhase,
+};
+use chrono::{Duration as ChronoDuration, Utc};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, watch};
+
+use crate::tls::{TransportStream, connect_transport};
+use crate::{FetchedMessage, RetryPolicy, SyncBatchOutcome, SyncOptions};
+
+struct ImapSession {
+    reader: BufReader<TransportStream>,
+    tag_seq: u32,
+}
+
+#[derive(Debug)]
+struct ImapResponse {
+    untagged: Vec<String>,
+    literals: Vec<(String, Vec<u8>)>,
+    tagged_ok: bool,
+    status_line: String,
+}
+
+impl ImapSession {
+    async fn connect(endpoint: &ServerEndpoint) -> CoreResult<Self> {
+        let stream = connect_transport(&endpoint.host, endpoint.port, endpoint.tls).await?;
+        let mut reader = BufReader::new(stream);
+        let mut greeting = String::new();
+        reader
+            .read_line(&mut greeting)
+            .await
+            .map_err(|e| CoreError::Sync(format!("IMAP greeting read failed: {e}")))?;
+        if !greeting.starts_with("* OK") && !greeting.starts_with("* PREAUTH") {
+            return Err(CoreError::Sync(format!("unexpected IMAP greeting: {greeting}")));
+        }
+        Ok(Self { reader, tag_seq: 0 })
+    }
+
+    fn next_tag(&mut self) -> String {
+        self.tag_seq += 1;
+        format!("A{:04}", self.tag_seq)
+    }
+
+    async fn write_raw(&mut self, data: &str) -> CoreResult<()> {
+        let stream = self.reader.get_mut();
+        stream
+            .write_all(data.as_bytes())
+            .await
+            .map_err(|e| CoreError::Sync(format!("IMAP write failed: {e}")))?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| CoreError::Sync(format!("IMAP flush failed: {e}")))?;
+        Ok(())
+    }
+
+    async fn command(&mut self, cmd: &str) -> CoreResult<ImapResponse> {
+        let tag = self.next_tag();
+        self.write_raw(&format!("{tag} {cmd}\r\n")).await?;
+
+        let mut untagged = Vec::new();
+        let mut literals = Vec::new();
+        let mut line = String::new();
+
+        loop {
+            line.clear();
+            let n = self
+                .reader
+                .read_line(&mut line)
+                .await
+                .map_err(|e| CoreError::Sync(format!("IMAP read failed: {e}")))?;
+            if n == 0 {
+                return Err(CoreError::Sync("IMAP server closed connection".into()));
+            }
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+
+            if trimmed.starts_with(&format!("{tag} ")) {
+                let rest = &trimmed[tag.len() + 1..];
+                let ok = rest.to_ascii_uppercase().starts_with("OK");
+                return Ok(ImapResponse {
+                    untagged,
+                    literals,
+                    tagged_ok: ok,
+                    status_line: trimmed,
+                });
+            }
+
+            if let Some(lit_len) = parse_literal_len(&trimmed) {
+                let mut lit_buf = vec![0u8; lit_len];
+                self.reader
+                    .read_exact(&mut lit_buf)
+                    .await
+                    .map_err(|e| CoreError::Sync(format!("IMAP literal read failed: {e}")))?;
+                // Consume trailing line like `)\r\n`
+                let mut tail = String::new();
+                let _ = self.reader.read_line(&mut tail).await;
+                literals.push((trimmed, lit_buf));
+            } else {
+                untagged.push(trimmed);
+            }
+        }
+    }
+}
+
+fn parse_literal_len(line: &str) -> Option<usize> {
+    if !line.ends_with('}') {
+        return None;
+    }
+    let open = line.rfind('{')?;
+    line[open + 1..line.len() - 1].parse::<usize>().ok()
+}
+
+fn imap_endpoint(account: &AccountConfig) -> CoreResult<ServerEndpoint> {
+    if let Some(ep) = &account.imap {
+        return Ok(ep.clone());
+    }
+    ProviderPreset::for_provider(account.provider)
+        .imap
+        .ok_or_else(|| CoreError::Validation("IMAP endpoint is not configured".into()))
+}
+
+fn password_creds(credentials: &CredentialPayload) -> CoreResult<(&str, &str)> {
+    match credentials {
+        CredentialPayload::Password { username, secret } => {
+            Ok((username.as_str(), secret.as_str()))
+        }
+        CredentialPayload::OAuth2 { access_token, .. } => Ok(("", access_token.as_str())),
+    }
+}
+
+fn emit(tx: Option<&mpsc::UnboundedSender<CoreEvent>>, ev: CoreEvent) {
+    if let Some(sender) = tx {
+        let _ = sender.send(ev);
+    }
+}
+
+fn map_imap_role(flags: &str, name: &str) -> FolderRole {
+    let fl = flags.to_ascii_lowercase();
+    let nl = name.to_ascii_lowercase();
+    if nl == "inbox" {
+        FolderRole::Inbox
+    } else if fl.contains("\\sent") || nl.contains("sent") || name.contains("已发送") {
+        FolderRole::Sent
+    } else if fl.contains("\\drafts") || nl.contains("draft") || name.contains("草稿") {
+        FolderRole::Drafts
+    } else if fl.contains("\\trash") || nl.contains("deleted") || nl.contains("trash") || name.contains("已删除") {
+        FolderRole::Trash
+    } else if fl.contains("\\junk") || nl.contains("junk") || nl.contains("spam") || name.contains("垃圾") {
+        FolderRole::Spam
+    } else if fl.contains("\\archive") || nl.contains("archive") || name.contains("归档") {
+        FolderRole::Archive
+    } else {
+        FolderRole::Custom
+    }
+}
+
+fn parse_list_folders(account_id: &str, untagged: &[String]) -> Vec<Folder> {
+    let mut folders = Vec::new();
+    for line in untagged {
+        if !line.to_ascii_uppercase().starts_with("* LIST ") {
+            continue;
+        }
+        let flags = line
+            .find('(')
+            .and_then(|s| line[s..].find(')').map(|e| &line[s + 1..s + e]))
+            .unwrap_or("");
+        let name = if let Some(last_quote) = line.rfind('"') {
+            if let Some(prev_quote) = line[..last_quote].rfind('"') {
+                line[prev_quote + 1..last_quote].to_string()
+            } else {
+                continue;
+            }
+        } else {
+            line.split_whitespace().last().unwrap_or("").to_string()
+        };
+        if name.is_empty() {
+            continue;
+        }
+        folders.push(Folder {
+            id: format!("{account_id}:{name}"),
+            account_id: account_id.to_string(),
+            role: map_imap_role(flags, &name),
+            remote_id: name.clone(),
+            name,
+            unread_count: 0,
+            total_count: 0,
+            uid_validity: None,
+            sync_cursor: None,
+        });
+    }
+    folders
+}
+
+fn parse_search_uids(untagged: &[String]) -> Vec<u32> {
+    let mut uids = Vec::new();
+    for line in untagged {
+        if line.to_ascii_uppercase().starts_with("* SEARCH") {
+            for tok in line.split_whitespace().skip(2) {
+                if let Ok(uid) = tok.parse::<u32>() {
+                    uids.push(uid);
+                }
+            }
+        }
+    }
+    uids
+}
+
+fn extract_uid_from_fetch_header(line: &str) -> Option<u32> {
+    let upper = line.to_ascii_uppercase();
+    let idx = upper.find("UID ")?;
+    let rest = &line[idx + 4..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().ok()
+}
+
+fn quick_header_value(raw: &[u8], header_name: &str) -> String {
+    let text = String::from_utf8_lossy(raw);
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(header_name) {
+                return v.trim().to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn build_fetched_from_raw(uid: u32, folder: &str, raw: Vec<u8>, is_read: bool) -> FetchedMessage {
+    let subject = quick_header_value(&raw, "Subject");
+    let from_raw = quick_header_value(&raw, "From");
+    let snippet = String::from_utf8_lossy(&raw)
+        .split("\r\n\r\n")
+        .nth(1)
+        .unwrap_or("")
+        .chars()
+        .take(120)
+        .collect();
+
+    FetchedMessage {
+        remote_id: uid.to_string(),
+        thread_id: None,
+        folder_remote_id: folder.to_string(),
+        uid: Some(uid),
+        subject,
+        from: EmailAddress {
+            name: None,
+            address: from_raw,
+        },
+        to: Vec::new(),
+        cc: Vec::new(),
+        snippet,
+        received_at: Utc::now(),
+        sent_at: None,
+        is_read,
+        is_starred: false,
+        has_attachments: false,
+        labels: Vec::new(),
+        text_body: None,
+        html_body: None,
+        raw_rfc822: Some(raw),
+    }
+}
+
+async fn login_and_handshake(
+    session: &mut ImapSession,
+    account: &AccountConfig,
+    credentials: &CredentialPayload,
+) -> CoreResult<()> {
+    let (user, secret) = password_creds(credentials)?;
+    let effective_user = if user.is_empty() {
+        account.email.as_str()
+    } else {
+        user
+    };
+
+    let _ = session.command("CAPABILITY").await?;
+
+    let login_resp = session
+        .command(&format!(
+            "LOGIN \"{}\" \"{}\"",
+            effective_user.replace('"', "\\\""),
+            secret.replace('"', "\\\"")
+        ))
+        .await?;
+    if !login_resp.tagged_ok {
+        let upper = login_resp.status_line.to_ascii_uppercase();
+        if upper.contains("AUTHENTICATIONFAILED") || upper.contains("AUTH") || upper.contains("LOGIN") {
+            return Err(CoreError::Auth(format!(
+                "IMAP authentication failed: {}",
+                login_resp.status_line
+            )));
+        }
+        return Err(CoreError::Sync(format!(
+            "IMAP LOGIN rejected: {}",
+            login_resp.status_line
+        )));
+    }
+
+    if matches!(account.provider, ProviderKind::NetEase163 | ProviderKind::QQ) {
+        let _ = session
+            .command(
+                "ID (\"name\" \"AetherMail\" \"version\" \"0.1.0\" \"vendor\" \"AetherMail\" \"support-email\" \"support@aethermail.local\")",
+            )
+            .await?;
+    }
+
+    Ok(())
+}
+
+async fn command_with_throttle_retry(
+    session: &mut ImapSession,
+    cmd: &str,
+    policy: &RetryPolicy,
+) -> CoreResult<ImapResponse> {
+    let attempts = policy.max_attempts.max(1);
+    let mut backoff_ms = policy.initial_backoff_ms.max(1);
+
+    for attempt in 0..attempts {
+        let resp = session.command(cmd).await?;
+        if resp.tagged_ok {
+            return Ok(resp);
+        }
+        let upper = resp.status_line.to_ascii_uppercase();
+        if upper.contains("AUTHENTICATIONFAILED") {
+            return Err(CoreError::Auth(resp.status_line));
+        }
+        if (upper.contains("THROTTLED") || upper.contains("TRYAGAIN")) && attempt + 1 < attempts {
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            backoff_ms = (backoff_ms * 2).min(policy.max_backoff_ms.max(backoff_ms));
+            continue;
+        }
+        return Err(CoreError::Sync(format!("IMAP command `{cmd}` failed: {}", resp.status_line)));
+    }
+
+    Err(CoreError::Sync("exhausted IMAP retry attempts".into()))
+}
+
+pub async fn sync_imap(
+    account: &AccountConfig,
+    credentials: &CredentialPayload,
+    options: &SyncOptions,
+    event_tx: Option<&mpsc::UnboundedSender<CoreEvent>>,
+) -> CoreResult<SyncBatchOutcome> {
+    emit(
+        event_tx,
+        CoreEvent::SyncStarted {
+            account_id: account.id.clone(),
+            phase: options.phase,
+        },
+    );
+
+    let res = sync_imap_inner(account, credentials, options, event_tx).await;
+    if let Err(err) = &res {
+        emit(
+            event_tx,
+            CoreEvent::SyncFailed {
+                account_id: account.id.clone(),
+                error: err.to_string(),
+                auth_expired: matches!(err, CoreError::Auth(_)),
+            },
+        );
+    }
+    res
+}
+
+async fn sync_imap_inner(
+    account: &AccountConfig,
+    credentials: &CredentialPayload,
+    options: &SyncOptions,
+    event_tx: Option<&mpsc::UnboundedSender<CoreEvent>>,
+) -> CoreResult<SyncBatchOutcome> {
+    let endpoint = imap_endpoint(account)?;
+    let mut session = ImapSession::connect(&endpoint).await?;
+    login_and_handshake(&mut session, account, credentials).await?;
+
+    let list_resp = session.command("LIST \"\" \"*\"").await?;
+    let folders = parse_list_folders(&account.id, &list_resp.untagged);
+
+    let sel_resp = session.command("SELECT \"INBOX\"").await?;
+    if !sel_resp.tagged_ok {
+        return Err(CoreError::Sync(format!(
+            "IMAP SELECT INBOX failed: {}",
+            sel_resp.status_line
+        )));
+    }
+
+    let search_cmd = match options.phase {
+        SyncPhase::HeadersFast => {
+            let since_date = Utc::now() - ChronoDuration::days(options.hot_window_days.max(1) as i64);
+            format!("UID SEARCH SINCE {}", since_date.format("%d-%b-%Y"))
+        }
+        SyncPhase::BodiesBackfill | SyncPhase::Incremental | SyncPhase::IdlePush => {
+            "UID SEARCH ALL".to_string()
+        }
+    };
+
+    let search_resp =
+        command_with_throttle_retry(&mut session, &search_cmd, &options.retry_policy).await?;
+    let mut uids = parse_search_uids(&search_resp.untagged);
+    if let Some(limit) = options.batch_limit {
+        if uids.len() > limit as usize {
+            uids = uids[uids.len() - limit as usize..].to_vec();
+        }
+    }
+
+    let fetch_item = match options.phase {
+        SyncPhase::HeadersFast => "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER])",
+        SyncPhase::BodiesBackfill | SyncPhase::Incremental | SyncPhase::IdlePush => {
+            "(UID FLAGS INTERNALDATE RFC822)"
+        }
+    };
+
+    let mut fetched_messages = Vec::new();
+    for uid in &uids {
+        let fetch_resp = command_with_throttle_retry(
+            &mut session,
+            &format!("UID FETCH {uid} {fetch_item}"),
+            &options.retry_policy,
+        )
+        .await?;
+        for (hdr_line, bytes) in fetch_resp.literals {
+            let parsed_uid = extract_uid_from_fetch_header(&hdr_line).unwrap_or(*uid);
+            let is_read = hdr_line.contains("\\Seen");
+            fetched_messages.push(build_fetched_from_raw(parsed_uid, "INBOX", bytes, is_read));
+        }
+    }
+
+    let _ = session.command("LOGOUT").await;
+
+    let min_uid = uids.iter().copied().min().unwrap_or(1);
+    let max_uid = uids.iter().copied().max().unwrap_or(0);
+    let next_cursor = match options.phase {
+        SyncPhase::HeadersFast => Some(format!("backfill:min_uid={min_uid}")),
+        _ => Some(format!("uidnext:{}", max_uid + 1)),
+    };
+
+    let new_messages = fetched_messages.len() as u32;
+    if new_messages > 0 {
+        emit(
+            event_tx,
+            CoreEvent::MessagesChanged {
+                account_id: account.id.clone(),
+                folder_id: Some("INBOX".to_string()),
+                message_ids: fetched_messages.iter().map(|m| m.remote_id.clone()).collect(),
+            },
+        );
+    }
+
+    emit(
+        event_tx,
+        CoreEvent::SyncCompleted {
+            account_id: account.id.clone(),
+            new_messages,
+            updated_messages: 0,
+            phase: options.phase,
+        },
+    );
+
+    Ok(SyncBatchOutcome {
+        outcome: SyncOutcome {
+            new_messages,
+            updated_messages: 0,
+            next_cursor,
+        },
+        phase: options.phase,
+        folders,
+        fetched_messages,
+        deleted_remote_ids: Vec::new(),
+        updated_credentials: None,
+    })
+}
+
+pub async fn mutate_imap(
+    account: &AccountConfig,
+    credentials: &CredentialPayload,
+    folder_remote_id: Option<&str>,
+    remote_ids: &[String],
+    mutation: &MessageMutation,
+) -> CoreResult<()> {
+    let endpoint = imap_endpoint(account)?;
+    let mut session = ImapSession::connect(&endpoint).await?;
+    login_and_handshake(&mut session, account, credentials).await?;
+    let folder = folder_remote_id.unwrap_or("INBOX");
+    session.command(&format!("SELECT \"{folder}\"")).await?;
+
+    let uid_set = remote_ids.join(",");
+    if !uid_set.is_empty() {
+        match mutation {
+            MessageMutation::MarkRead(true) => {
+                session
+                    .command(&format!("UID STORE {uid_set} +FLAGS.SILENT (\\Seen)"))
+                    .await?;
+            }
+            MessageMutation::MarkRead(false) => {
+                session
+                    .command(&format!("UID STORE {uid_set} -FLAGS.SILENT (\\Seen)"))
+                    .await?;
+            }
+            MessageMutation::MarkStarred(true) => {
+                session
+                    .command(&format!("UID STORE {uid_set} +FLAGS.SILENT (\\Flagged)"))
+                    .await?;
+            }
+            MessageMutation::MarkStarred(false) => {
+                session
+                    .command(&format!("UID STORE {uid_set} -FLAGS.SILENT (\\Flagged)"))
+                    .await?;
+            }
+            MessageMutation::MoveToFolder { folder_id } => {
+                let _ = session
+                    .command(&format!("UID MOVE {uid_set} \"{folder_id}\""))
+                    .await?;
+            }
+            MessageMutation::Delete { .. } => {
+                session
+                    .command(&format!("UID STORE {uid_set} +FLAGS.SILENT (\\Deleted)"))
+                    .await?;
+                let _ = session.command("EXPUNGE").await?;
+            }
+            MessageMutation::AddLabel(_) | MessageMutation::RemoveLabel(_) => {}
+        }
+    }
+    let _ = session.command("LOGOUT").await;
+    Ok(())
+}
+
+pub async fn watch_imap_idle(
+    account: &AccountConfig,
+    credentials: &CredentialPayload,
+    folder: &str,
+    event_tx: mpsc::UnboundedSender<CoreEvent>,
+    mut shutdown: watch::Receiver<bool>,
+) -> CoreResult<()> {
+    let endpoint = imap_endpoint(account)?;
+    let mut session = ImapSession::connect(&endpoint).await?;
+    login_and_handshake(&mut session, account, credentials).await?;
+    session.command(&format!("SELECT \"{folder}\"")).await?;
+
+    while !*shutdown.borrow() {
+        let tag = session.next_tag();
+        session.write_raw(&format!("{tag} IDLE\r\n")).await?;
+
+        let mut line = String::new();
+        let _ = session.reader.read_line(&mut line).await; // `+ idling`
+
+        let mut push_exists: Option<u32> = None;
+        loop {
+            line.clear();
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+                res = session.reader.read_line(&mut line) => {
+                    match res {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let upper = line.trim().to_ascii_uppercase();
+                            if upper.starts_with("* ") && upper.contains(" EXISTS") {
+                                push_exists = upper
+                                    .split_whitespace()
+                                    .nth(1)
+                                    .and_then(|s| s.parse::<u32>().ok());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        session.write_raw("DONE\r\n").await?;
+        loop {
+            line.clear();
+            let n = session.reader.read_line(&mut line).await.unwrap_or(0);
+            if n == 0 || line.starts_with(&format!("{tag} ")) {
+                break;
+            }
+        }
+
+        if let Some(exists_uid) = push_exists {
+            let _ = session
+                .command(&format!("UID FETCH {exists_uid} (UID FLAGS RFC822)"))
+                .await;
+            let _ = event_tx.send(CoreEvent::MessagesChanged {
+                account_id: account.id.clone(),
+                folder_id: Some(folder.to_string()),
+                message_ids: vec![exists_uid.to_string()],
+            });
+            let _ = event_tx.send(CoreEvent::SyncCompleted {
+                account_id: account.id.clone(),
+                new_messages: 1,
+                updated_messages: 0,
+                phase: SyncPhase::IdlePush,
+            });
+        }
+    }
+
+    let _ = session.command("LOGOUT").await;
+    Ok(())
+}

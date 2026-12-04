@@ -54,7 +54,7 @@ REQUIRED_SYMBOLS=(
   "_aether_free_string"
 )
 
-NM_OUTPUT="$(nm -gU "${LIB_DST}")"
+NM_OUTPUT="$(nm -gU "${LIB_DST}" 2>/dev/null || true)"
 for sym in "${REQUIRED_SYMBOLS[@]}"; do
   if ! grep -qE "[[:space:]]${sym}\$" <<< "${NM_OUTPUT}"; then
     echo "[build_rust] ERROR: missing required exported symbol: ${sym}" >&2

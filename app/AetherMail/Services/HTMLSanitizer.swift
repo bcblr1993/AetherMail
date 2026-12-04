@@ -1,0 +1,178 @@
+import Foundation
+
+public struct SanitizedHTMLResult: Equatable, Sendable {
+    public let html: String
+    public let trackingPixelsStripped: Int
+    public let remoteImagesBlocked: Int
+    public let strippedScriptsCount: Int
+
+    public init(
+        html: String,
+        trackingPixelsStripped: Int,
+        remoteImagesBlocked: Int,
+        strippedScriptsCount: Int
+    ) {
+        self.html = html
+        self.trackingPixelsStripped = trackingPixelsStripped
+        self.remoteImagesBlocked = remoteImagesBlocked
+        self.strippedScriptsCount = strippedScriptsCount
+    }
+}
+
+public enum WebViewNavigationDisposition: Equatable, Sendable {
+    case allowInline
+    case openExternally(URL)
+    case block
+}
+
+public protocol HTMLSanitizerProtocol: Sendable {
+    func sanitize(_ rawHTML: String, blockRemoteImages: Bool) -> SanitizedHTMLResult
+    func navigationDisposition(for url: URL?) -> WebViewNavigationDisposition
+}
+
+public final class HTMLSanitizer: HTMLSanitizerProtocol {
+    private static let trackingDomains = [
+        "open.track",
+        "pixel.",
+        "beacon.",
+        "track.",
+        "mailtrack.io",
+        "sendgrid.net/wf/open",
+        "list-manage.com/track/open",
+        "sidekickopen"
+    ]
+
+    public init() {}
+
+    public func sanitize(_ rawHTML: String, blockRemoteImages: Bool = false) -> SanitizedHTMLResult {
+        var output = rawHTML
+        var strippedScripts = 0
+        var trackingPixels = 0
+        var remoteBlocked = 0
+
+        // 1. Strip dangerous element pairs (<script>, <iframe>, <object>, <embed>)
+        for tag in ["script", "iframe", "object", "embed"] {
+            let blockPattern = "(?is)<\(tag)\\b[^>]*>.*?</\(tag)>"
+            let (replaced, count) = replacingMatches(in: output, pattern: blockPattern, with: "")
+            output = replaced
+            strippedScripts += count
+
+            let selfClosingPattern = "(?is)<\(tag)\\b[^>]*?/?>"
+            let (replacedSelf, countSelf) = replacingMatches(in: output, pattern: selfClosingPattern, with: "")
+            output = replacedSelf
+            strippedScripts += countSelf
+        }
+
+        // 2. Strip inline event handler attributes (on*=...)
+        let eventPattern = #"(?i)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#
+        let (noEvents, eventCount) = replacingMatches(in: output, pattern: eventPattern, with: "")
+        output = noEvents
+        strippedScripts += eventCount
+
+        // 3. Neutralize dangerous URI schemes (javascript:, vbscript:, data:text/html)
+        let schemePattern = #"(?i)(href|src|action)\s*=\s*(?:"\s*(?:javascript|vbscript|data:text/html):[^"]*"|'\s*(?:javascript|vbscript|data:text/html):[^']*'|(?:javascript|vbscript):[^\s>]+)"#
+        let (noSchemes, schemeCount) = replacingMatches(in: output, pattern: schemePattern, with: "$1=\"#blocked\"")
+        output = noSchemes
+        strippedScripts += schemeCount
+
+        // 4. Strip CSS expression(...) and -moz-binding
+        let cssExprPattern = #"(?i)expression\s*\([^)]*\)"#
+        let (noCssExpr, cssCount) = replacingMatches(in: output, pattern: cssExprPattern, with: "none")
+        output = noCssExpr
+        strippedScripts += cssCount
+
+        // 5. Inspect <img> tags for tracking pixels and remote image blocking
+        if let imgRegex = try? NSRegularExpression(pattern: #"(?is)<img\b[^>]*>"#, options: []) {
+            let nsString = output as NSString
+            let matches = imgRegex.matches(in: output, options: [], range: NSRange(location: 0, length: nsString.length))
+            var rebuilt = ""
+            var cursor = 0
+
+            for match in matches {
+                let prefixRange = NSRange(location: cursor, length: match.range.location - cursor)
+                rebuilt += nsString.substring(with: prefixRange)
+
+                let tagText = nsString.substring(with: match.range)
+                if isTrackingPixelTag(tagText) {
+                    trackingPixels += 1
+                } else if blockRemoteImages && isRemoteImageTag(tagText) {
+                    remoteBlocked += 1
+                } else {
+                    rebuilt += tagText
+                }
+                cursor = match.range.location + match.range.length
+            }
+            if cursor < nsString.length {
+                rebuilt += nsString.substring(from: cursor)
+            }
+            output = rebuilt
+        }
+
+        return SanitizedHTMLResult(
+            html: output,
+            trackingPixelsStripped: trackingPixels,
+            remoteImagesBlocked: remoteBlocked,
+            strippedScriptsCount: strippedScripts
+        )
+    }
+
+    public func navigationDisposition(for url: URL?) -> WebViewNavigationDisposition {
+        guard let url, let scheme = url.scheme?.lowercased() else {
+            return .block
+        }
+        switch scheme {
+        case "about", "cid":
+            return .allowInline
+        case "http", "https", "mailto":
+            return .openExternally(url)
+        default:
+            return .block
+        }
+    }
+
+    private func isTrackingPixelTag(_ tag: String) -> Bool {
+        let lower = tag.lowercased()
+        let isCid = lower.contains("cid:")
+
+        // Tiny dimensions: width=0/1 and height=0/1
+        let hasTinyWidth = lower.range(of: #"\bwidth\s*=\s*["']?[01]["']?"#, options: .regularExpression) != nil
+        let hasTinyHeight = lower.range(of: #"\bheight\s*=\s*["']?[01]["']?"#, options: .regularExpression) != nil
+        if hasTinyWidth && hasTinyHeight {
+            return true
+        }
+
+        // Hidden CSS
+        if lower.range(of: #"display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0\b"#, options: .regularExpression) != nil {
+            return true
+        }
+
+        // Known tracking domains/filenames (never flag inline cid:)
+        if !isCid {
+            for marker in Self.trackingDomains where lower.contains(marker) {
+                return true
+            }
+            if lower.contains("/pixel.gif") || lower.contains("/open.png") || lower.contains("/track.gif") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func isRemoteImageTag(_ tag: String) -> Bool {
+        let lower = tag.lowercased()
+        return lower.range(of: #"src\s*=\s*["']?\s*https?://"#, options: .regularExpression) != nil
+    }
+
+    private func replacingMatches(in input: String, pattern: String, with replacement: String) -> (String, Int) {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
+            return (input, 0)
+        }
+        let range = NSRange(location: 0, length: (input as NSString).length)
+        let matches = regex.matches(in: input, options: [], range: range)
+        guard !matches.isEmpty else {
+            return (input, 0)
+        }
+        let result = regex.stringByReplacingMatches(in: input, options: [], range: range, withTemplate: replacement)
+        return (result, matches.count)
+    }
+}
