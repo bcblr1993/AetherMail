@@ -78,7 +78,9 @@ public final class InboxViewModel {
         let yuan = Double(totalCents) / 100.0
         let formatter = NumberFormatter()
         formatter.numberStyle = .decimal
-        formatter.maximumFractionDigits = (totalCents % 100 == 0) ? 0 : 2
+        let fractionDigits = (totalCents % 100 == 0) ? 0 : 2
+        formatter.minimumFractionDigits = fractionDigits
+        formatter.maximumFractionDigits = fractionDigits
         return "¥" + (formatter.string(from: NSNumber(value: yuan)) ?? String(format: "%.2f", yuan))
     }
 

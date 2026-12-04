@@ -197,4 +197,54 @@ final class CoreClientTests: XCTestCase {
         let events = await pollTask.value
         XCTAssertTrue(events.isEmpty)
     }
+
+    func testLiveFFIEndToEndAccountsRulesSearchAndStorageStats() async throws {
+        let dir = try makeTempDataDir()
+        let client = try AetherCoreClient(config: CoreConfig(dataDir: dir.path, logLevel: "info", enableSearch: true))
+
+        // 1. Accounts: listAccounts -> upsertAccount -> listAccounts -> deleteAccount
+        let initialAccounts = try await client.listAccounts()
+        XCTAssertTrue(initialAccounts.isEmpty)
+
+        let savedAccount = try await client.upsertAccount(SampleFixtures.qqAccount)
+        XCTAssertEqual(savedAccount.id, SampleFixtures.qqAccount.id)
+        XCTAssertEqual(savedAccount.email, "1029384@qq.com")
+
+        let accountsAfterUpsert = try await client.listAccounts()
+        XCTAssertEqual(accountsAfterUpsert.count, 1)
+        XCTAssertEqual(accountsAfterUpsert.first?.provider, .qq)
+
+        // 2. Rules: saveRule -> listRules -> deleteRule
+        let rule = SampleFixtures.sampleRules[0]
+        let savedRule = try await client.saveRule(rule)
+        XCTAssertEqual(savedRule.id, rule.id)
+        XCTAssertEqual(savedRule.name, rule.name)
+
+        let rulesAfterSave = try await client.listRules()
+        XCTAssertEqual(rulesAfterSave.count, 1)
+        XCTAssertEqual(rulesAfterSave.first?.condition.op, .and)
+
+        try await client.deleteRule(ruleId: rule.id)
+        let rulesAfterDelete = try await client.listRules()
+        XCTAssertTrue(rulesAfterDelete.isEmpty)
+
+        // 3. Search: searchMessages against live Tantivy + jieba index
+        let searchResponse = try await client.searchMessages(
+            SearchRequest(query: "招商银行 from:cmbchina.com", accountId: nil, limit: 20, offset: 0, highlight: true)
+        )
+        XCTAssertEqual(searchResponse.totalHits, 0)
+        XCTAssertTrue(searchResponse.hits.isEmpty)
+        XCTAssertEqual(searchResponse.parsedQuery.raw, "招商银行 from:cmbchina.com")
+
+        // 4. StorageStats: getStorageStats against live SQLite WAL
+        let stats = try await client.getStorageStats()
+        XCTAssertEqual(stats.accountCount, 1)
+        XCTAssertEqual(stats.messageCount, 0)
+        XCTAssertGreaterThan(stats.sqliteBytes, 0)
+
+        // Clean up account
+        try await client.deleteAccount(accountId: SampleFixtures.qqAccount.id)
+        let accountsAfterDelete = try await client.listAccounts()
+        XCTAssertTrue(accountsAfterDelete.isEmpty)
+    }
 }

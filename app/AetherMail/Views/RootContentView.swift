@@ -170,29 +170,45 @@ struct RootContentView: View {
                 }
             }
 
+            if controller.showAddAccountModal {
+                ZStack {
+                    Color.black.opacity(0.45)
+                        .ignoresSafeArea()
+                        .onTapGesture { controller.showAddAccountModal = false }
+                    AddAccountModalView(
+                        isPresented: $controller.showAddAccountModal,
+                        coreClient: controller.coreClient,
+                        keychainStore: controller.keychainStore
+                    ) {
+                        await controller.inboxVM.loadInitial()
+                    }
+                    .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.primary.opacity(0.14)))
+                    .shadow(radius: 28)
+                }
+            }
+
+            if controller.composeVM.isPresented {
+                ZStack {
+                    Color.black.opacity(0.45)
+                        .ignoresSafeArea()
+                        .onTapGesture { controller.composeVM.isPresented = false }
+                    ComposeModalView(
+                        composeVM: controller.composeVM,
+                        keychainStore: controller.keychainStore
+                    )
+                    .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.primary.opacity(0.14)))
+                    .shadow(radius: 28)
+                }
+            }
+
             floatingToasts
         }
         .frame(minWidth: 1020, minHeight: 660)
-        .sheet(isPresented: $controller.showAddAccountModal) {
-            AddAccountModalView(
-                isPresented: $controller.showAddAccountModal,
-                coreClient: controller.coreClient,
-                keychainStore: controller.keychainStore
-            ) {
-                await controller.inboxVM.loadInitial()
-            }
-        }
-        .sheet(isPresented: Binding(
-            get: { controller.composeVM.isPresented },
-            set: { controller.composeVM.isPresented = $0 }
-        )) {
-            ComposeModalView(
-                composeVM: controller.composeVM,
-                keychainStore: controller.keychainStore
-            )
-        }
         .task {
             await controller.bootstrap()
+            await runAutomatedScreenshotCaptureIfRequested()
         }
         .onAppear { installKeyboardMonitor() }
         .onDisappear { removeKeyboardMonitor() }
@@ -334,6 +350,14 @@ struct RootContentView: View {
                     controller.searchVM.close()
                     return nil
                 }
+                if controller.showAddAccountModal {
+                    controller.showAddAccountModal = false
+                    return nil
+                }
+                if controller.composeVM.isPresented {
+                    controller.composeVM.isPresented = false
+                    return nil
+                }
                 return event
             }
 
@@ -378,6 +402,53 @@ struct RootContentView: View {
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
             keyMonitor = nil
+        }
+    }
+
+    private func runAutomatedScreenshotCaptureIfRequested() async {
+        let args = CommandLine.arguments
+        guard let flagIdx = args.firstIndex(of: "--capture-ui"),
+              flagIdx + 1 < args.count else {
+            return
+        }
+        let outputDir = URL(fileURLWithPath: args[flagIdx + 1], isDirectory: true)
+        try? FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        captureMainWindow(to: outputDir.appendingPathComponent("shot_01_inbox.png"))
+
+        controller.searchVM.open()
+        controller.searchVM.query = "发票"
+        await controller.searchVM.executeSearchNow()
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        captureMainWindow(to: outputDir.appendingPathComponent("shot_02_search.png"))
+        controller.searchVM.close()
+
+        await controller.inboxVM.selectView(.rules)
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        captureMainWindow(to: outputDir.appendingPathComponent("shot_03_rules.png"))
+
+        await controller.inboxVM.selectView(.unified)
+        controller.showAddAccountModal = true
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        captureMainWindow(to: outputDir.appendingPathComponent("shot_04_add_account.png"))
+        controller.showAddAccountModal = false
+
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        NSApplication.shared.terminate(nil)
+    }
+
+    private func captureMainWindow(to url: URL) {
+        guard let window = NSApp.windows.first(where: { $0.isVisible && $0.frame.width >= 800 }),
+              let view = window.contentView?.superview ?? window.contentView else {
+            return
+        }
+        view.layoutSubtreeIfNeeded()
+        let bounds = view.bounds
+        guard let rep = view.bitmapImageRepForCachingDisplay(in: bounds) else { return }
+        view.cacheDisplay(in: bounds, to: rep)
+        if let pngData = rep.representation(using: .png, properties: [:]) {
+            try? pngData.write(to: url)
         }
     }
 }
