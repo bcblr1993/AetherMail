@@ -1,0 +1,67 @@
+name: AetherMail
+options:
+  bundleIdPrefix: com.aethermail
+  deploymentTarget:
+    macOS: "15.0"
+  groupSortPosition: top
+settings:
+  base:
+    ARCHS: arm64
+    MACOSX_DEPLOYMENT_TARGET: "15.0"
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    DEVELOPMENT_TEAM: 5984KQD4D7
+targets:
+  AetherMail:
+    type: application
+    platform: macOS
+    sources:
+      - path: AetherMail
+    dependencies:
+      - sdk: Security.framework
+      - sdk: Network.framework
+      - sdk: WebKit.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.aethermail.app
+        INFOPLIST_KEY_CFBundleDisplayName: AetherMail
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
+        GENERATE_INFOPLIST_FILE: YES
+        ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_STYLE: Automatic
+        SWIFT_INCLUDE_PATHS: "$(PROJECT_DIR)/../core/aethermail-ffi/include"
+        HEADER_SEARCH_PATHS: "$(PROJECT_DIR)/../core/aethermail-ffi/include"
+        LIBRARY_SEARCH_PATHS: "$(PROJECT_DIR)/Vendor"
+        OTHER_LDFLAGS:
+          - "-laethermail_core"
+          - "-lc++"
+          - "-liconv"
+          - "-framework"
+          - "Security"
+          - "-framework"
+          - "CoreFoundation"
+          - "-framework"
+          - "SystemConfiguration"
+  AetherMailTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: AetherMailTests
+    dependencies:
+      - target: AetherMail
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.aethermail.tests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_INCLUDE_PATHS: "$(PROJECT_DIR)/../core/aethermail-ffi/include"
+        HEADER_SEARCH_PATHS: "$(PROJECT_DIR)/../core/aethermail-ffi/include"
+        LIBRARY_SEARCH_PATHS: "$(PROJECT_DIR)/Vendor"
+schemes:
+  AetherMail:
+    build:
+      targets:
+        AetherMail: all
+        AetherMailTests: [test]
+    test:
+      targets:
+        - AetherMailTests

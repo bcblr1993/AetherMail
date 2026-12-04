@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = [
+    "aethermail-types",
+    "aethermail-storage",
+    "aethermail-search",
+    "aethermail-auto",
+    "aethermail-sync",
+    "aethermail-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["AetherMail Contributors"]
+
+[workspace.dependencies]
+aethermail-types = { path = "aethermail-types" }
+aethermail-storage = { path = "aethermail-storage" }
+aethermail-search = { path = "aethermail-search" }
+aethermail-auto = { path = "aethermail-auto" }
+aethermail-sync = { path = "aethermail-sync" }
+
+anyhow = "1.0"
+async-trait = "0.1"
+base64 = "0.22"
+blake3 = "1.8"
+chrono = { version = "0.4", features = ["serde"] }
+encoding_rs = "0.8"
+jieba-rs = "0.11"
+regex = "1.12"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.39", features = ["bundled"] }
+rustls = "0.23"
+rustls-native-certs = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tantivy = "0.27"
+thiserror = "2.0"
+tokio = { version = "1.52", features = ["full"] }
+tokio-rustls = "0.26"
+tracing = "0.1"
+url = { version = "2.5", features = ["serde"] }
+uuid = { version = "1.23", features = ["v4", "serde"] }
+zstd = "0.13"

@@ -1,0 +1,28 @@
+# Rust build artifacts
+core/target/
+**/*.rs.bk
+
+# Xcode / Swift / macOS build artifacts
+app/build/
+app/DerivedData/
+app/AetherMail.xcodeproj/
+app/Vendor/*.a
+*.xcuserdata
+xcuserdata/
+*.xcworkspace/xcuserdata/
+.build/
+
+# macOS & editor files
+.DS_Store
+.AppleDouble
+.LSOverride
+*.swp
+*.swo
+*~
+
+# Temporary DMG mounts & test scratch files (do NOT ignore releases/ source archives or reports)
+*.dmg.mount/
+mnt_dmg*/
+tmp/
+*.tmp
+*.log

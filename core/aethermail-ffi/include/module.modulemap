@@ -1,0 +1,4 @@
+module AetherMailCore {
+    header "aethermail_core.h"
+    export *
+}
