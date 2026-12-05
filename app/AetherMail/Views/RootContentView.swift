@@ -66,7 +66,9 @@ public final class AppController {
         restartBackgroundSyncLoop()
 
         if !CommandLine.arguments.contains("--capture-ui") {
-            if !isDemoMode && !inboxVM.accounts.isEmpty {
+            if !isDemoMode && inboxVM.accounts.isEmpty {
+                showAddAccountModal = true
+            } else if !isDemoMode && !inboxVM.accounts.isEmpty {
                 Task { await syncNow() }
             }
             if updater.autoCheckOnLaunch {
@@ -265,10 +267,18 @@ struct RootContentView: View {
                     AddAccountModalView(
                         isPresented: $controller.showAddAccountModal,
                         coreClient: controller.coreClient,
-                        keychainStore: controller.keychainStore
-                    ) {
-                        await controller.inboxVM.loadInitial()
-                    }
+                        keychainStore: controller.keychainStore,
+                        existingAccounts: controller.inboxVM.accounts,
+                        onAccountAdded: {
+                            await controller.inboxVM.loadInitial()
+                        },
+                        onLoadDemoData: {
+                            Task {
+                                await controller.switchToDemoMode()
+                                controller.showAddAccountModal = false
+                            }
+                        }
+                    )
                     .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 16))
                     .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.primary.opacity(0.14)))
                     .shadow(radius: 28)
@@ -583,11 +593,11 @@ struct RootContentView: View {
         controller.showAddAccountModal = false
 
         controller.updater.state = .available(AppcastManifest(
-            version: "1.2.0",
-            build: 3,
+            version: "1.3.0",
+            build: 4,
             releaseDate: "2026-12-06T12:00:00Z",
             notesMarkdown: "- 优化百万级本地索引内存占用\n- 增强 QQ 邮箱 IMAP IDLE 断线重连稳定性",
-            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v1.2.0/AetherMail-1.2.0-arm64.zip",
+            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v1.3.0/AetherMail-1.3.0-arm64.zip",
             sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             sizeBytes: 17_400_000,
             minMacos: "15.0"

@@ -223,195 +223,621 @@ private struct SearchHitRow: View {
     }
 }
 
-// MARK: - Add Account Modal
+// MARK: - Add Account Modal (Smart Aggregation Wizard)
 
 struct AddAccountModalView: View {
     @Binding var isPresented: Bool
     let coreClient: any CoreClientProtocol
     let keychainStore: any KeychainStoreProtocol
+    let existingAccounts: [AccountConfig]
     let onAccountAdded: () async -> Void
+    let onLoadDemoData: (() -> Void)?
 
-    enum OAuthInputMode: String, CaseIterable {
+    enum WizardStep: Equatable {
+        case hub
+        case connect(provider: ProviderKind, brandName: String)
+        case connectedSuccess(email: String, provider: ProviderKind, brandName: String)
+    }
+
+    enum AuthMode: String, CaseIterable {
+        case appPassword = "授权码 / 应用密码"
         case browserPkce = "浏览器 OAuth2 授权"
-        case appPassword = "应用专用密码 (IMAP)"
         case manualToken = "手动粘贴 Token"
     }
 
-    @State private var selectedProvider: ProviderKind?
+    private let discoveryService = LocalMailDiscoveryService()
+    private let clientIdStore = OAuthClientIdStore()
+
+    @State private var step: WizardStep = .hub
+    @State private var quickEmailInput = ""
+    @State private var discoveredAccounts: [DiscoveredEmailAccount] = []
+    @State private var newlyConnected: [AccountConfig] = []
+
     @State private var email = ""
     @State private var displayName = ""
     @State private var secret = ""
     @State private var oauthClientId = ""
-    @State private var oauthMode: OAuthInputMode = .browserPkce
+    @State private var authMode: AuthMode = .appPassword
     @State private var imapHost = ""
     @State private var imapPort = "993"
+    @State private var imapTls: TlsMode = .implicitTls
     @State private var smtpHost = ""
     @State private var smtpPort = "465"
-    @State private var isSubmitting = false
-    @State private var statusMessage: String?
+    @State private var smtpTls: TlsMode = .implicitTls
+    @State private var showAdvanced = false
 
-    private let providers: [(ProviderKind, String, String)] = [
-        (.gmail, "Gmail", "OAuth2 + Gmail REST / 应用密码"),
-        (.outlook, "Outlook / 365", "OAuth2 + MS Graph / IMAP"),
-        (.qq, "QQ 邮箱", "IMAP IDLE + GB18030 修复"),
-        (.netease163, "网易 163 / 126", "IMAP ID 扩展自动兼容"),
-        (.icloud, "iCloud 邮箱", "IMAP + SMTP 自动配置"),
-        (.customImap, "企业邮 / 通用 IMAP", "自定义 SSL/STARTTLS")
+    @State private var clipboardCandidate: String?
+    @State private var isSubmitting = false
+    @State private var progressStage: String?
+    @State private var errorSummary: String?
+    @State private var errorHint: String?
+
+    private let quickProviders: [(ProviderKind, String, String)] = [
+        (.gmail, "Gmail", "应用密码 / OAuth2"),
+        (.outlook, "Outlook / 365", "应用密码 / OAuth2"),
+        (.qq, "QQ 邮箱", "16 位授权码直连"),
+        (.netease163, "网易 163 / 126", "IMAP ID 自动兼容"),
+        (.icloud, "iCloud 邮箱", "App 专用密码"),
+        (.customImap, "企业邮 / IMAP", "域名自动探测配置")
     ]
 
+    init(
+        isPresented: Binding<Bool>,
+        coreClient: any CoreClientProtocol,
+        keychainStore: any KeychainStoreProtocol,
+        existingAccounts: [AccountConfig] = [],
+        onAccountAdded: @escaping () async -> Void,
+        onLoadDemoData: (() -> Void)? = nil
+    ) {
+        self._isPresented = isPresented
+        self.coreClient = coreClient
+        self.keychainStore = keychainStore
+        self.existingAccounts = existingAccounts
+        self.onAccountAdded = onAccountAdded
+        self.onLoadDemoData = onLoadDemoData
+    }
+
+    private var allConnectedAccounts: [AccountConfig] {
+        var combined = existingAccounts
+        let existingIds = Set(combined.map { $0.email.lowercased() })
+        for acc in newlyConnected where !existingIds.contains(acc.email.lowercased()) {
+            combined.append(acc)
+        }
+        return combined
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("添加邮箱账号")
-                        .font(.headline)
-                    Text("所有凭据均加密存放在 macOS Keychain，邮件 100% 本地直连同步")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("✕") { isPresented = false }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+        VStack(alignment: .leading, spacing: 14) {
+            wizardHeader
+
+            if !allConnectedAccounts.isEmpty {
+                connectedStrip
             }
 
-            if let provider = selectedProvider {
-                providerConfigForm(provider: provider)
-            } else {
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                    ForEach(providers, id: \.0) { item in
+            Divider()
+
+            switch step {
+            case .hub:
+                hubView
+            case let .connect(provider, brandName):
+                connectView(provider: provider, brandName: brandName)
+            case let .connectedSuccess(addedEmail, provider, brandName):
+                successView(addedEmail: addedEmail, provider: provider, brandName: brandName)
+            }
+        }
+        .padding(20)
+        .frame(width: 600)
+        .onAppear {
+            refreshLocalDiscovery()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if case let .connect(provider, _) = step {
+                checkClipboardForCode(provider: provider)
+            }
+        }
+    }
+
+    private var wizardHeader: some View {
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("快速聚合你的所有邮箱")
+                    .font(.headline)
+                Text("输入邮箱自动匹配服务器，所有密码仅加密存放在 macOS 钥匙串，100% 本地直连同步")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("✕") { isPresented = false }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+        }
+    }
+
+    private var connectedStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                Text("已接入 (\(allConnectedAccounts.count))：")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                ForEach(allConnectedAccounts) { acc in
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(acc.provider.badgeColor)
+                            .frame(width: 7, height: 7)
+                        Text(acc.email)
+                            .font(.caption)
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.green)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.green.opacity(0.10), in: Capsule())
+                }
+            }
+        }
+    }
+
+    // MARK: - Step 1: Aggregation Hub
+
+    private var hubView: some View {
+        let liveDetection = EmailProviderDetector.isValidEmail(quickEmailInput)
+            ? EmailProviderDetector.detect(email: quickEmailInput)
+            : nil
+
+        return VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("① 输入任意邮箱地址，立即自动识别配置")
+                    .font(.callout.weight(.semibold))
+                HStack(spacing: 8) {
+                    Image(systemName: "envelope.badge.shield.half.filled")
+                        .foregroundStyle(Color.accentColor)
+                    TextField("输入任意邮箱地址（支持 Gmail / QQ / Outlook / 163 / 企业邮）", text: $quickEmailInput)
+                        .textFieldStyle(.plain)
+                        .font(.body)
+                        .onSubmit {
+                            if EmailProviderDetector.isValidEmail(quickEmailInput) {
+                                enterConnectFlow(withEmail: quickEmailInput)
+                            }
+                        }
+                    Button("下一步 →") {
+                        enterConnectFlow(withEmail: quickEmailInput)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(!EmailProviderDetector.isValidEmail(quickEmailInput))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.accentColor.opacity(0.35)))
+
+                if let detection = liveDetection {
+                    HStack(spacing: 6) {
+                        Circle().fill(detection.provider.badgeColor).frame(width: 7, height: 7)
+                        Text("已自动识别为「\(detection.brandName)」· 已自动补全服务器配置")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Label("② 本机发现的邮箱地址（只读扫描地址，不读取密码）", systemImage: "macbook.and.iphone")
+                        .font(.callout.weight(.semibold))
+                    Spacer()
+                    Button("重新扫描本机") {
+                        refreshLocalDiscovery()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                }
+
+                if discoveredAccounts.isEmpty {
+                    Text("未从 Git / Apple / Mail 配置中扫描到其他邮箱，可在上方直接输入或下方选择服务商。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(nsColor: .controlBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(discoveredAccounts) { item in
+                                Button {
+                                    enterConnectFlow(withEmail: item.email)
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Circle()
+                                            .fill(item.provider.badgeColor)
+                                            .frame(width: 8, height: 8)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(item.email)
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                            Text("\(item.displayName) · \(item.sourceLabel)")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        if item.alreadyConnected || allConnectedAccounts.contains(where: { $0.email.caseInsensitiveCompare(item.email) == .orderedSame }) {
+                                            Text("已接入")
+                                                .font(.caption2)
+                                                .foregroundStyle(.green)
+                                        } else {
+                                            Image(systemName: "plus.circle.fill")
+                                                .foregroundStyle(Color.accentColor)
+                                        }
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+                                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.10)))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("③ 或直接选择邮箱服务商")
+                    .font(.callout.weight(.semibold))
+
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                    ForEach(quickProviders, id: \.0) { item in
                         Button {
-                            selectedProvider = item.0
-                            displayName = item.1
-                            statusMessage = nil
+                            enterConnectFlow(provider: item.0, brandName: item.1)
                         } label: {
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack {
-                                    Circle().fill(item.0.badgeColor).frame(width: 9, height: 9)
-                                    Text(item.1).font(.callout.weight(.semibold))
-                                    Spacer()
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Circle().fill(item.0.badgeColor).frame(width: 8, height: 8)
+                                    Text(item.1)
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
                                 }
                                 Text(item.2)
-                                    .font(.caption)
+                                    .font(.caption2)
                                     .foregroundStyle(.secondary)
+                                    .lineLimit(1)
                             }
-                            .padding(12)
+                            .padding(10)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
-                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.10)))
+                            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.08)))
                         }
                         .buttonStyle(.plain)
                     }
                 }
             }
 
-            if let statusMessage {
-                Text(statusMessage)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
+            Divider()
+
+            HStack {
+                if allConnectedAccounts.isEmpty, let onLoadDemoData {
+                    Button("先看演示数据体验一下") {
+                        onLoadDemoData()
+                    }
+                    .buttonStyle(.bordered)
+                }
+                Spacer()
+                if allConnectedAccounts.isEmpty {
+                    Button("稍后再说") { isPresented = false }
+                        .buttonStyle(.bordered)
+                } else {
+                    Button("完成，进入收件箱（共 \(allConnectedAccounts.count) 个邮箱）") {
+                        isPresented = false
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
             }
         }
-        .padding(20)
-        .frame(width: 540)
     }
 
-    private func providerConfigForm(provider: ProviderKind) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+    // MARK: - Step 2: Guided Connect Flow
+
+    private func connectView(provider: ProviderKind, brandName: String) -> some View {
+        let guide = ProviderSetupGuide.guide(for: provider, brandName: brandName)
+
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Button("← 返回选择") {
-                    selectedProvider = nil
-                    statusMessage = nil
+                Button("← 返回聚合向导") {
+                    step = .hub
+                    clearErrors()
                 }
                 .buttonStyle(.borderless)
                 Spacer()
-                Text(provider.displayName)
-                    .font(.callout.weight(.semibold))
+                HStack(spacing: 6) {
+                    Circle().fill(provider.badgeColor).frame(width: 8, height: 8)
+                    Text(brandName)
+                        .font(.callout.weight(.semibold))
+                }
             }
 
-            TextField("邮箱地址（例如 name@example.com）", text: $email)
-                .textFieldStyle(.roundedBorder)
-            TextField("显示名称", text: $displayName)
-                .textFieldStyle(.roundedBorder)
-
-            if provider == .gmail || provider == .outlook {
-                Picker("认证方式", selection: $oauthMode) {
-                    ForEach(OAuthInputMode.allCases, id: \.self) { mode in
-                        Text(mode.rawValue).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-
-                if oauthMode == .browserPkce {
-                    TextField("OAuth2 Client ID", text: $oauthClientId)
-                        .textFieldStyle(.roundedBorder)
-                    Text("将自动启动本地回环接收器并打开浏览器完成 PKCE 授权，之后立即同步收信。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                } else if oauthMode == .appPassword {
-                    SecureField("应用专用密码 / IMAP 授权码", text: $secret)
-                        .textFieldStyle(.roundedBorder)
-                } else {
-                    SecureField("OAuth2 Access Token", text: $secret)
-                        .textFieldStyle(.roundedBorder)
-                }
-            } else {
-                SecureField("应用专用密码 / IMAP 授权码", text: $secret)
+            VStack(alignment: .leading, spacing: 8) {
+                TextField("邮箱地址（例如 name@example.com）", text: $email)
+                    .textFieldStyle(.roundedBorder)
+                TextField("显示名称（发件人署名，默认自动填充）", text: $displayName)
                     .textFieldStyle(.roundedBorder)
             }
 
-            if provider == .customImap {
+            // 3-step visual setup card
+            VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    TextField("IMAP 服务器", text: $imapHost).textFieldStyle(.roundedBorder)
-                    TextField("端口", text: $imapPort).textFieldStyle(.roundedBorder).frame(width: 72)
+                    Text(guide.title)
+                        .font(.caption.weight(.semibold))
+                    Spacer()
+                    if let url = guide.helpURL {
+                        Button(guide.helpButtonTitle) {
+                            NSWorkspace.shared.open(url)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
                 }
-                HStack {
-                    TextField("SMTP 服务器", text: $smtpHost).textFieldStyle(.roundedBorder)
-                    TextField("端口", text: $smtpPort).textFieldStyle(.roundedBorder).frame(width: 72)
+                ForEach(Array(guide.steps.enumerated()), id: \.offset) { idx, line in
+                    Text("\(idx + 1). \(line)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.accentColor.opacity(0.18)))
+
+            if authMode == .appPassword {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        SecureField(guide.passwordPlaceholder, text: $secret)
+                            .textFieldStyle(.roundedBorder)
+                        Button("检测剪贴板") {
+                            checkClipboardForCode(provider: provider, forcePasteWhenValid: true)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    if let candidate = clipboardCandidate, candidate != secret {
+                        Button {
+                            secret = candidate
+                            clipboardCandidate = nil
+                        } label: {
+                            Label("检测到剪贴板中的授权码 · 点击一键填入", systemImage: "sparkles")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.green)
+                        .controlSize(.small)
+                    }
+                }
+            } else if authMode == .browserPkce {
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("OAuth2 Client ID（输入一次后将自动记住）", text: $oauthClientId)
+                        .textFieldStyle(.roundedBorder)
+                    Text("点击下方按钮后将拉起默认浏览器完成授权，并自动读取你的邮箱地址与姓名，无需手动填写。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                SecureField("OAuth2 Access Token", text: $secret)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            DisclosureGroup("高级选项：OAuth2 浏览器授权 / 自定义 IMAP 服务器", isExpanded: $showAdvanced) {
+                VStack(alignment: .leading, spacing: 8) {
+                    if provider == .gmail || provider == .outlook {
+                        Picker("认证方式", selection: $authMode) {
+                            ForEach(AuthMode.allCases, id: \.self) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+
+                    HStack {
+                        TextField("IMAP 主机（留空用预设）", text: $imapHost).textFieldStyle(.roundedBorder)
+                        TextField("端口", text: $imapPort).textFieldStyle(.roundedBorder).frame(width: 68)
+                        Picker("", selection: $imapTls) {
+                            Text("SSL").tag(TlsMode.implicitTls)
+                            Text("STARTTLS").tag(TlsMode.startTls)
+                        }
+                        .labelsHidden()
+                        .frame(width: 96)
+                    }
+                    HStack {
+                        TextField("SMTP 主机（留空用预设）", text: $smtpHost).textFieldStyle(.roundedBorder)
+                        TextField("端口", text: $smtpPort).textFieldStyle(.roundedBorder).frame(width: 68)
+                        Picker("", selection: $smtpTls) {
+                            Text("SSL").tag(TlsMode.implicitTls)
+                            Text("STARTTLS").tag(TlsMode.startTls)
+                        }
+                        .labelsHidden()
+                        .frame(width: 96)
+                    }
+                }
+                .padding(.top, 6)
+            }
+            .font(.caption)
+
+            if let errorSummary {
+                VStack(alignment: .leading, spacing: 3) {
+                    Label(errorSummary, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                    if let errorHint {
+                        Text(errorHint)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
             }
 
             HStack {
-                if isSubmitting {
+                if isSubmitting, let progressStage {
                     ProgressView().controlSize(.small)
-                    Text("正在连接并同步邮箱…")
+                    Text(progressStage)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button(provider == .gmail || provider == .outlook ? (oauthMode == .browserPkce ? "打开浏览器授权并接入" : "保存并同步") : "保存并同步") {
-                    Task { await saveAccount(provider: provider) }
+                Button(authMode == .browserPkce ? "打开浏览器授权并接入" : "验证连接并开始收信") {
+                    Task { await saveAndSyncAccount(provider: provider, brandName: brandName) }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(isSubmitting || email.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(isSubmitting || !canSubmit(provider: provider))
             }
         }
     }
 
-    private func saveAccount(provider: ProviderKind) async {
+    // MARK: - Step 3: Success & Batch Loop
+
+    private func successView(addedEmail: String, provider: ProviderKind, brandName: String) -> some View {
+        VStack(spacing: 16) {
+            Image(systemName: "checkmark.seal.fill")
+                .font(.system(size: 40))
+                .foregroundStyle(.green)
+
+            VStack(spacing: 4) {
+                Text("\(addedEmail) 已接入统一收件箱")
+                    .font(.title3.weight(.semibold))
+                Text("\(brandName) · 首轮收信与智能提取已启动")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 12) {
+                Button("+ 继续添加下一个邮箱") {
+                    quickEmailInput = ""
+                    clearErrors()
+                    refreshLocalDiscovery()
+                    step = .hub
+                }
+                .buttonStyle(.bordered)
+
+                Button("完成，进入收件箱") {
+                    isPresented = false
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 24)
+    }
+
+    // MARK: - Actions & Helpers
+
+    private func refreshLocalDiscovery() {
+        let connected = allConnectedAccounts.map(\.email)
+        discoveredAccounts = discoveryService.discoverAccounts(existingEmails: connected)
+    }
+
+    private func enterConnectFlow(withEmail rawEmail: String) {
+        let trimmed = rawEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let detection = EmailProviderDetector.detect(email: trimmed)
+        enterConnectFlow(provider: detection.provider, brandName: detection.brandName, presetEmail: trimmed, detection: detection)
+    }
+
+    private func enterConnectFlow(
+        provider: ProviderKind,
+        brandName: String,
+        presetEmail: String = "",
+        detection: ProviderDetectionResult? = nil
+    ) {
+        clearErrors()
+        email = presetEmail
+        displayName = brandName
+        secret = ""
+        clipboardCandidate = nil
+        authMode = .appPassword
+        showAdvanced = (provider == .customImap && !(detection?.isRecognizedDomain ?? false))
+        oauthClientId = clientIdStore.clientId(for: provider)
+
+        if let det = detection {
+            imapHost = det.imap?.host ?? ""
+            imapPort = det.imap.map { String($0.port) } ?? "993"
+            imapTls = det.imap?.tls ?? .implicitTls
+            smtpHost = det.smtp?.host ?? ""
+            smtpPort = det.smtp.map { String($0.port) } ?? "465"
+            smtpTls = det.smtp?.tls ?? .implicitTls
+        } else {
+            imapHost = ""
+            imapPort = "993"
+            imapTls = .implicitTls
+            smtpHost = ""
+            smtpPort = "465"
+            smtpTls = .implicitTls
+        }
+
+        step = .connect(provider: provider, brandName: brandName)
+        checkClipboardForCode(provider: provider)
+    }
+
+    private func checkClipboardForCode(provider: ProviderKind, forcePasteWhenValid: Bool = false) {
+        let pbText = NSPasteboard.general.string(forType: .string)
+        let candidate = ClipboardCodeDetector.detectAppPasswordCandidate(from: pbText, provider: provider)
+        clipboardCandidate = candidate
+        if forcePasteWhenValid, let candidate {
+            secret = candidate
+            clipboardCandidate = nil
+        }
+    }
+
+    private func clearErrors() {
+        errorSummary = nil
+        errorHint = nil
+        progressStage = nil
+    }
+
+    private func canSubmit(provider: ProviderKind) -> Bool {
+        if authMode == .browserPkce {
+            return !oauthClientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        let hasEmail = !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if !hasEmail { return false }
+        return !secret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func saveAndSyncAccount(provider: ProviderKind, brandName: String) async {
         isSubmitting = true
-        statusMessage = nil
-        defer { isSubmitting = false }
+        clearErrors()
+        defer {
+            isSubmitting = false
+            progressStage = nil
+        }
 
-        let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
-        let id = "acc-\(provider.rawValue)-\(UUID().uuidString.prefix(8))"
+        var resolvedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        var resolvedDisplayName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let accountId = "acc-\(provider.rawValue)-\(UUID().uuidString.prefix(8))"
 
-        let useOAuth: Bool = (provider == .gmail || provider == .outlook) && oauthMode != .appPassword
-        let auth: AuthKind = useOAuth ? .oauth2Pkce : .appPassword
-        let imapEndpoint: ServerEndpoint? = provider == .customImap && !imapHost.isEmpty
-            ? ServerEndpoint(host: imapHost, port: UInt16(imapPort) ?? 993, tls: .implicitTls)
+        let useOAuth = (provider == .gmail || provider == .outlook) && authMode != .appPassword
+        let authKind: AuthKind = useOAuth ? .oauth2Pkce : .appPassword
+
+        let cleanImapHost = imapHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSmtpHost = smtpHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let imapEndpoint: ServerEndpoint? = !cleanImapHost.isEmpty
+            ? ServerEndpoint(host: cleanImapHost, port: UInt16(imapPort) ?? 993, tls: imapTls)
             : nil
-        let smtpEndpoint: ServerEndpoint? = provider == .customImap && !smtpHost.isEmpty
-            ? ServerEndpoint(host: smtpHost, port: UInt16(smtpPort) ?? 465, tls: .implicitTls)
+        let smtpEndpoint: ServerEndpoint? = !cleanSmtpHost.isEmpty
+            ? ServerEndpoint(host: cleanSmtpHost, port: UInt16(smtpPort) ?? 465, tls: smtpTls)
             : nil
 
         do {
-            let credentials: CredentialPayload?
-            if useOAuth && oauthMode == .browserPkce {
+            let credentials: CredentialPayload
+            if useOAuth && authMode == .browserPkce {
                 let cid = oauthClientId.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !cid.isEmpty else {
-                    statusMessage = "请输入 OAuth2 Client ID（或切换为「应用专用密码」接入）"
+                    errorSummary = "请填写 OAuth2 Client ID"
+                    errorHint = "若暂未申请 OAuth2 Client ID，可直接关闭高级选项，使用上方的「授权码 / 应用密码」接入。"
                     return
                 }
+                clientIdStore.saveClientId(cid, for: provider)
+                progressStage = "① 正在拉起浏览器完成 OAuth2 授权…"
+
                 let server = try await OAuthLoopbackServer()
                 let begin = try await coreClient.beginOAuth2Pkce(
                     provider: provider,
@@ -431,6 +857,18 @@ struct AddAccountModalView: View {
                     redirectUri: server.redirectURI,
                     tokenUrlOverride: nil
                 )
+                if resolvedEmail.isEmpty,
+                   let profile = await OAuthProfileFetcher.fetchUserInfo(accessToken: tokenRes.accessToken, provider: provider) {
+                    resolvedEmail = profile.email
+                    if resolvedDisplayName.isEmpty || resolvedDisplayName == brandName {
+                        resolvedDisplayName = profile.displayName ?? brandName
+                    }
+                }
+                guard !resolvedEmail.isEmpty else {
+                    errorSummary = "未能自动读取邮箱地址"
+                    errorHint = "请在上方手动填写你的邮箱地址后再试。"
+                    return
+                }
                 try keychainStore.saveOAuthTokens(
                     OAuthTokens(
                         accessToken: tokenRes.accessToken,
@@ -438,7 +876,7 @@ struct AddAccountModalView: View {
                         expiresAt: tokenRes.expiresAt,
                         scope: tokenRes.scope
                     ),
-                    accountId: id
+                    accountId: accountId
                 )
                 credentials = .oauth2(
                     accessToken: tokenRes.accessToken,
@@ -447,38 +885,46 @@ struct AddAccountModalView: View {
                     scope: tokenRes.scope
                 )
             } else if useOAuth {
-                guard !secret.isEmpty else {
-                    statusMessage = "请粘贴 OAuth2 Access Token"
-                    return
-                }
-                try keychainStore.saveOAuthTokens(OAuthTokens(accessToken: secret), accountId: id)
-                credentials = .oauth2(accessToken: secret, refreshToken: nil, expiresAt: nil, scope: nil)
-            } else if !secret.isEmpty {
-                try keychainStore.savePassword(secret, accountId: id)
-                credentials = .password(username: trimmedEmail, secret: secret)
+                let token = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+                try keychainStore.saveOAuthTokens(OAuthTokens(accessToken: token), accountId: accountId)
+                credentials = .oauth2(accessToken: token, refreshToken: nil, expiresAt: nil, scope: nil)
             } else {
-                credentials = nil
+                let normalized = ClipboardCodeDetector.normalizeAppPassword(secret, provider: provider)
+                try keychainStore.savePassword(normalized, accountId: accountId)
+                credentials = .password(username: resolvedEmail, secret: normalized)
             }
 
             let config = AccountConfig(
-                id: id,
-                email: trimmedEmail,
-                displayName: displayName.isEmpty ? provider.displayName : displayName,
+                id: accountId,
+                email: resolvedEmail,
+                displayName: resolvedDisplayName.isEmpty ? brandName : resolvedDisplayName,
                 provider: provider,
-                authKind: auth,
+                authKind: authKind,
                 imap: imapEndpoint,
                 smtp: smtpEndpoint,
                 oauthClientId: oauthClientId.isEmpty ? nil : oauthClientId
             )
 
-            _ = try await coreClient.upsertAccount(config)
-            if let credentials {
-                try? await coreClient.syncAccount(accountId: id, credentials: credentials, fullSync: true)
+            progressStage = "② 正在验证邮箱服务器与收信状态…"
+            let saved = try await coreClient.upsertAccount(config)
+            do {
+                try await coreClient.syncAccount(accountId: accountId, credentials: credentials, fullSync: true)
+            } catch {
+                // Roll back failed connection so user doesn't end up with broken zombie accounts.
+                try? await coreClient.deleteAccount(accountId: accountId)
+                try? keychainStore.deleteCredential(accountId: accountId)
+                throw error
             }
+
+            progressStage = "③ 已同步最新邮件，正在更新收件箱…"
+            newlyConnected.append(saved)
             await onAccountAdded()
-            isPresented = false
+            refreshLocalDiscovery()
+            step = .connectedSuccess(email: resolvedEmail, provider: provider, brandName: brandName)
         } catch {
-            statusMessage = "接入失败：\(error.localizedDescription)"
+            let translated = FriendlyErrorTranslator.translate(error, provider: provider)
+            errorSummary = translated.summary
+            errorHint = translated.hint
         }
     }
 }

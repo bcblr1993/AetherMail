@@ -680,7 +680,7 @@ struct ReadingPaneView: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
             HStack(spacing: 12) {
-                Button("+ 添加邮箱账号", action: onOpenAddAccount)
+                Button("🚀 一键聚合我的邮箱", action: onOpenAddAccount)
                     .buttonStyle(.borderedProminent)
                 Button("体验示例数据", action: onLoadDemoData)
                     .buttonStyle(.bordered)

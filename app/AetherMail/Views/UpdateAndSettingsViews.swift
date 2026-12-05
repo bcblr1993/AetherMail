@@ -216,10 +216,22 @@ struct SettingsView: View {
                 UpdaterSettingsSectionView(updater: controller.updater)
             }
 
+            Section("OAuth2 浏览器一键登录配置（可选）") {
+                OAuthSettingsSectionView()
+            }
+
             Section("已连接邮箱账号 (\(controller.inboxVM.accounts.count))") {
                 if controller.inboxVM.accounts.isEmpty {
-                    Text("尚未添加邮箱账号")
-                        .foregroundStyle(.secondary)
+                    HStack {
+                        Text("尚未添加邮箱账号")
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("+ 添加更多邮箱") {
+                            controller.showAddAccountModal = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
                 } else {
                     ForEach(controller.inboxVM.accounts) { acc in
                         HStack {
@@ -243,11 +255,59 @@ struct SettingsView: View {
                             .controlSize(.small)
                         }
                     }
+                    HStack {
+                        Spacer()
+                        Button("+ 添加更多邮箱") {
+                            controller.showAddAccountModal = true
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
                 }
             }
         }
         .formStyle(.grouped)
-        .frame(width: 540, height: 440)
+        .frame(width: 540, height: 500)
+    }
+}
+
+private struct OAuthSettingsSectionView: View {
+    private let store = OAuthClientIdStore()
+    @State private var gmailClientId = ""
+    @State private var outlookClientId = ""
+    @State private var savedHint = false
+
+    var body: some View {
+        TextField("Google OAuth2 Client ID", text: $gmailClientId)
+            .textFieldStyle(.roundedBorder)
+        TextField("Microsoft / Outlook OAuth2 Client ID", text: $outlookClientId)
+            .textFieldStyle(.roundedBorder)
+        HStack {
+            if savedHint {
+                Text("已保存")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+            }
+            Spacer()
+            Button("清空") {
+                gmailClientId = ""
+                outlookClientId = ""
+                store.saveClientId("", for: .gmail)
+                store.saveClientId("", for: .outlook)
+                savedHint = true
+            }
+            .buttonStyle(.bordered)
+            Button("保存 Client ID") {
+                store.saveClientId(gmailClientId, for: .gmail)
+                store.saveClientId(outlookClientId, for: .outlook)
+                savedHint = true
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .onAppear {
+            gmailClientId = store.clientId(for: .gmail)
+            outlookClientId = store.clientId(for: .outlook)
+        }
     }
 }
 
