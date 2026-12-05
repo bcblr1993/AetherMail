@@ -512,6 +512,10 @@ public enum ClipboardCodeDetector {
 
 public enum FriendlyErrorTranslator {
     public static func translate(_ error: Error, provider: ProviderKind) -> (summary: String, hint: String) {
+        if case let CoreClientError.rpcError(rpc) = error, rpc.code == .authError {
+            return authFailureDiagnosis(for: provider, detail: rpc.message)
+        }
+
         let raw = ((error as? LocalizedError)?.errorDescription ?? error.localizedDescription).trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = raw.lowercased()
 
@@ -520,31 +524,35 @@ public enum FriendlyErrorTranslator {
         }
         if lower.contains("timeout") || lower.contains("timed out") || lower.contains("超时") {
             if provider == .gmail {
-                return ("连接 Google 服务器超时", "请确认系统代理已放行 Google 域名，或尝试切换网络后再试。")
+                return ("连接 Google 服务器超时", "请确认系统代理或网络可访问 imap.gmail.com:993，或稍后再试。")
             }
             return ("连接邮箱服务器超时", "请检查网络连接、防火墙或端口配置是否正确。")
         }
-        if lower.contains("auth") || lower.contains("login") || lower.contains("credential") || lower.contains("535") || lower.contains("invalid") || lower.contains("认证") || lower.contains("授权") {
-            switch provider {
-            case .qq:
-                return ("QQ 邮箱授权验证失败", "请确认填写的是「16 位 IMAP 授权码」而非 QQ 登录密码，并在 QQ 邮箱网页设置中开启了 IMAP/SMTP 服务。")
-            case .netease163:
-                return ("网易邮箱授权验证失败", "请确认已在网易网页设置中开启「IMAP/SMTP 服务」并填写新生成的客户端授权密码。")
-            case .gmail:
-                return ("Gmail 登录认证失败", "Google 邮箱需使用开启两步验证后生成的「16 位应用专用密码」，或使用高阶 OAuth2 登录。")
-            case .outlook:
-                return ("Outlook 认证失败", "请确认应用密码有效且账号未禁用 IMAP；如为 Microsoft 365 组织邮箱，建议使用浏览器 OAuth2 登录。")
-            case .icloud:
-                return ("iCloud 登录认证失败", "请确认填写的是 Apple 账户生成的「App 专用密码」(xxxx-xxxx-xxxx-xxxx)，而非 Apple ID 主密码。")
-            case .customImap:
-                return ("邮箱账号或密码验证失败", "请核对完整邮箱地址、密码以及「高级选项」中的 IMAP/SMTP 主机与端口。")
-            }
+        if lower.contains("auth") || lower.contains("login") || lower.contains("credential") || lower.contains("535") || lower.contains("invalid") || lower.contains("认证") || lower.contains("授权") || lower.contains("webalert") {
+            return authFailureDiagnosis(for: provider, detail: raw)
         }
-        if lower.contains("tls") || lower.contains("certificate") || lower.contains("ssl") || lower.contains("connection refused") || lower.contains("dns") {
-            return ("无法连接到邮箱服务器", "请展开「高级选项」检查 IMAP/SMTP 服务器地址、端口（常见 993/465/587）和加密模式。")
+        if lower.contains("tls") || lower.contains("certificate") || lower.contains("ssl") || lower.contains("connection refused") || lower.contains("dns") || lower.contains("tcp connect") {
+            return ("无法连接到邮箱服务器：\(raw)", "请展开「高级选项」检查 IMAP/SMTP 服务器地址、端口（常见 993/465/587）和加密模式。")
         }
 
         return ("连接或同步未完成：\(raw)", "请检查邮箱地址与授权码是否正确，或查看「高级选项」中的服务器配置。")
+    }
+
+    private static func authFailureDiagnosis(for provider: ProviderKind, detail: String) -> (summary: String, hint: String) {
+        switch provider {
+        case .qq:
+            return ("QQ 邮箱授权验证失败", "请确认填写的是「16 位 IMAP 授权码」而非 QQ 登录密码，并在 QQ 邮箱网页设置中开启了 IMAP/SMTP 服务。（\(detail)）")
+        case .netease163:
+            return ("网易邮箱授权验证失败", "请确认已在网易网页设置中开启「IMAP/SMTP 服务」并填写新生成的客户端授权密码。（\(detail)）")
+        case .gmail:
+            return ("Gmail 登录认证失败", "请确认已生成 Google 16 位「应用专用密码」且开启了两步验证/IMAP（建议直接点击“一键填入”避免空格问题）。（\(detail)）")
+        case .outlook:
+            return ("Outlook 认证失败", "请确认应用密码有效且账号未禁用 IMAP；如为 Microsoft 365 组织邮箱，建议使用浏览器 OAuth2 登录。（\(detail)）")
+        case .icloud:
+            return ("iCloud 登录认证失败", "请确认填写的是 Apple 账户生成的「App 专用密码」(xxxx-xxxx-xxxx-xxxx)，而非 Apple ID 主密码。（\(detail)）")
+        case .customImap:
+            return ("邮箱账号或密码验证失败", "请核对完整邮箱地址、密码以及「高级选项」中的 IMAP/SMTP 主机与端口。（\(detail)）")
+        }
     }
 }
 

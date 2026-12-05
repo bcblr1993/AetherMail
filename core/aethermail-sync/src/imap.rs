@@ -27,14 +27,16 @@ struct ImapResponse {
     status_line: String,
 }
 
+const IMAP_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
 impl ImapSession {
     async fn connect(endpoint: &ServerEndpoint) -> CoreResult<Self> {
         let stream = connect_transport(&endpoint.host, endpoint.port, endpoint.tls).await?;
         let mut reader = BufReader::new(stream);
         let mut greeting = String::new();
-        reader
-            .read_line(&mut greeting)
+        tokio::time::timeout(IMAP_IO_TIMEOUT, reader.read_line(&mut greeting))
             .await
+            .map_err(|_| CoreError::Sync("IMAP server greeting timed out".into()))?
             .map_err(|e| CoreError::Sync(format!("IMAP greeting read failed: {e}")))?;
         if !greeting.starts_with("* OK") && !greeting.starts_with("* PREAUTH") {
             return Err(CoreError::Sync(format!("unexpected IMAP greeting: {greeting}")));
@@ -91,10 +93,9 @@ impl ImapSession {
 
         loop {
             line.clear();
-            let n = self
-                .reader
-                .read_line(&mut line)
+            let n = tokio::time::timeout(IMAP_IO_TIMEOUT, self.reader.read_line(&mut line))
                 .await
+                .map_err(|_| CoreError::Sync(format!("IMAP command `{cmd}` timed out")))?
                 .map_err(|e| CoreError::Sync(format!("IMAP read failed: {e}")))?;
             if n == 0 {
                 return Err(CoreError::Sync("IMAP server closed connection".into()));
@@ -114,14 +115,15 @@ impl ImapSession {
 
             if let Some(lit_len) = parse_literal_len(&trimmed) {
                 let mut lit_buf = vec![0u8; lit_len];
-                self.reader
-                    .read_exact(&mut lit_buf)
+                tokio::time::timeout(IMAP_IO_TIMEOUT, self.reader.read_exact(&mut lit_buf))
                     .await
+                    .map_err(|_| CoreError::Sync("IMAP literal read timed out".into()))?
                     .map_err(|e| CoreError::Sync(format!("IMAP literal read failed: {e}")))?;
-                // Consume trailing line like `)\r\n`
+                // Consume trailing line like ` FLAGS (\Seen))\r\n` or `)\r\n`
                 let mut tail = String::new();
-                let _ = self.reader.read_line(&mut tail).await;
-                literals.push((trimmed, lit_buf));
+                let _ = tokio::time::timeout(IMAP_IO_TIMEOUT, self.reader.read_line(&mut tail)).await;
+                let combined_hdr = format!("{trimmed} {}", tail.trim());
+                literals.push((combined_hdr, lit_buf));
             } else {
                 untagged.push(trimmed);
             }
@@ -403,12 +405,10 @@ async fn login_and_handshake(
 
     let _ = session.command("CAPABILITY").await?;
 
+    let escaped_user = effective_user.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped_secret = secret.replace('\\', "\\\\").replace('"', "\\\"");
     let login_resp = session
-        .command(&format!(
-            "LOGIN \"{}\" \"{}\"",
-            effective_user.replace('"', "\\\""),
-            secret.replace('"', "\\\"")
-        ))
+        .command(&format!("LOGIN \"{escaped_user}\" \"{escaped_secret}\""))
         .await?;
     if !login_resp.tagged_ok {
         let upper = login_resp.status_line.to_ascii_uppercase();
@@ -550,7 +550,7 @@ async fn sync_imap_inner(
     let fetch_item = match options.phase {
         SyncPhase::HeadersFast => "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER])",
         SyncPhase::BodiesBackfill | SyncPhase::Incremental | SyncPhase::IdlePush => {
-            "(UID FLAGS INTERNALDATE RFC822)"
+            "(UID FLAGS INTERNALDATE BODY.PEEK[])"
         }
     };
 

@@ -695,3 +695,9 @@ async fn sy04_imap_authenticationfailed_returns_auth_error_without_retry_loop() 
         }
     )));
 }
+
+#[test]
+fn sy05_tls_connector_initializes_without_crypto_provider_panic() {
+    aethermail_sync::tls::build_tls_connector()
+        .expect("TLS connector should initialize cleanly without CryptoProvider panic");
+}

@@ -140,6 +140,16 @@ final class AccountOnboardingTests: XCTestCase {
         XCTAssertTrue(cancelDiag.summary.contains("取消"))
     }
 
+    func testCoreClientErrorLocalizedDescriptionAndRpcAuthTranslation() {
+        let rpcErr = CoreClientError.rpcError(RpcError(code: .authError, message: "IMAP authentication failed", retryable: false))
+        XCTAssertEqual(rpcErr.localizedDescription, "IMAP authentication failed")
+        XCTAssertFalse(rpcErr.localizedDescription.contains("CoreClientError error"))
+
+        let gmailDiag = FriendlyErrorTranslator.translate(rpcErr, provider: .gmail)
+        XCTAssertTrue(gmailDiag.summary.contains("Gmail"))
+        XCTAssertTrue(gmailDiag.hint.contains("IMAP authentication failed"))
+    }
+
     func testOAuthProfileFetcherAndClientIdStore() throws {
         let googleJSON = Data(#"{"email":"alex@gmail.com","name":"Alex Chen"}"#.utf8)
         let googleProfile = OAuthProfileFetcher.parseUserInfo(data: googleJSON, provider: .gmail)

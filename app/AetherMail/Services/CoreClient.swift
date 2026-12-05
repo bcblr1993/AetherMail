@@ -171,13 +171,30 @@ private struct EncodedRpcRequest: Encodable {
     }
 }
 
-public enum CoreClientError: Error, Equatable, Sendable {
+public enum CoreClientError: Error, LocalizedError, Equatable, Sendable {
     case notInitialized
     case initializationFailed(String)
     case rpcError(RpcError)
     case encodingFailed(String)
     case decodingFailed(String)
     case unimplemented
+
+    public var errorDescription: String? {
+        switch self {
+        case .notInitialized:
+            return "Rust 核心引擎尚未初始化"
+        case let .initializationFailed(msg):
+            return "核心引擎初始化失败：\(msg)"
+        case let .rpcError(err):
+            return err.message
+        case let .encodingFailed(msg):
+            return "请求编码失败：\(msg)"
+        case let .decodingFailed(msg):
+            return "响应解码失败：\(msg)"
+        case .unimplemented:
+            return "该功能尚未实现"
+        }
+    }
 }
 
 // MARK: - CoreClient Protocol

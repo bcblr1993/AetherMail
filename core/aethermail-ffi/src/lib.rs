@@ -28,6 +28,16 @@ fn to_c_string(s: String) -> *mut c_char {
     }
 }
 
+fn extract_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
 unsafe fn write_error_out(error_out: *mut *mut c_char, message: String) {
     if !error_out.is_null() {
         unsafe {
@@ -85,9 +95,10 @@ pub unsafe extern "C" fn aether_create(
 
     match result {
         Ok(ptr) => ptr,
-        Err(_) => {
+        Err(payload) => {
+            let msg = extract_panic_message(payload);
             unsafe {
-                write_error_out(error_out, "panic during aether_create".to_string());
+                write_error_out(error_out, format!("panic during aether_create: {msg}"));
             }
             ptr::null_mut()
         }
@@ -173,12 +184,13 @@ pub unsafe extern "C" fn aether_invoke(
 
     match result {
         Ok(ptr) => ptr,
-        Err(_) => {
+        Err(payload) => {
+            let msg = extract_panic_message(payload);
             let resp = RpcResponse::err(
                 "",
                 RpcError {
                     code: ErrorCode::InternalError,
-                    message: "panic during aether_invoke".to_string(),
+                    message: format!("panic during aether_invoke: {msg}"),
                     retryable: false,
                 },
             );

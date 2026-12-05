@@ -73,10 +73,12 @@ public enum ErrorCode: String, Codable, Equatable, Sendable {
     case notImplemented = "not_implemented"
 }
 
-public struct RpcError: Codable, Equatable, Sendable, Error {
+public struct RpcError: Codable, Equatable, Sendable, LocalizedError {
     public let code: ErrorCode
     public let message: String
     public let retryable: Bool
+
+    public var errorDescription: String? { message }
 
     public init(code: ErrorCode, message: String, retryable: Bool) {
         self.code = code

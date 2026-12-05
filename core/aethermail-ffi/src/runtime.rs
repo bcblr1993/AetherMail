@@ -31,6 +31,7 @@ pub(crate) struct CoreRuntime {
 
 impl CoreRuntime {
     pub(crate) fn new(config: CoreConfig) -> CoreResult<Self> {
+        aethermail_sync::tls::ensure_tls_provider_installed();
         if config.data_dir.trim().is_empty() {
             return Err(CoreError::Validation("data_dir must not be empty".into()));
         }
@@ -481,7 +482,7 @@ impl CoreRuntime {
             cursor,
             phase,
             batch_limit: if full_sync || matches!(phase, SyncPhase::BodiesBackfill) {
-                Some(100)
+                Some(30)
             } else {
                 None
             },
