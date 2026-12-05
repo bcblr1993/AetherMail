@@ -298,3 +298,20 @@ fn au01_parses_multipart_alternative_related_inline_cids_and_attachments() {
     assert_eq!(pdf.content_type, "application/pdf");
     assert_eq!(pdf.bytes, pdf_bytes);
 }
+
+#[test]
+fn au07_html_snippet_strips_style_and_script_blocks() {
+    let processor = MailAutoProcessor::new();
+    let raw = b"From: TikTok <notification@service.tiktok.com>\r\n\
+Subject: New update\r\n\
+Content-Type: text/html; charset=utf-8\r\n\r\n\
+<html><head><style>@import 'https://cdn.example.com/a.css'; body, html { margin: 0 auto !important; }</style>\
+<script>console.log('ignored');</script></head>\
+<body><p>Hello&nbsp;world &amp; welcome!</p></body></html>";
+
+    let parsed = processor.parse_mime(raw).expect("HTML mail parses cleanly");
+    assert!(!parsed.snippet.contains("@import"));
+    assert!(!parsed.snippet.contains("margin: 0"));
+    assert!(!parsed.snippet.contains("console.log"));
+    assert!(parsed.snippet.contains("Hello world & welcome!"));
+}

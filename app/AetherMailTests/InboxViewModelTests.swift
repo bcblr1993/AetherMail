@@ -158,4 +158,39 @@ final class InboxViewModelTests: XCTestCase {
             XCTFail("Expected detail for m2")
         }
     }
+
+    func testRenameAccountAndMixedCurrencyTotalAndErrorPreservation() async {
+        let mock = MockCoreClient()
+        let vm = InboxViewModel(coreClient: mock)
+        await vm.loadInitial()
+
+        // 1. Rename account and verify state + toast update
+        await vm.renameAccount(id: "acc-gmail", newName: "工作 Gmail")
+        XCTAssertEqual(vm.accounts.first(where: { $0.id == "acc-gmail" })?.displayName, "工作 Gmail")
+        XCTAssertEqual(vm.toastMessage, "已重命名为「工作 Gmail」")
+
+        // 2. Currency-aware bill formatting: CNY default vs USD-only bill
+        XCTAssertEqual(vm.totalBillsFormatted, "¥4,280.50")
+        vm.extractionsByMessageId["m2"] = ExtractionResult(
+            id: "ext-usd",
+            messageId: "m2",
+            accountId: "acc-qq",
+            kind: .bill,
+            data: .bill(BillExtraction(amount: "19.99", amountMinorUnits: 1999, currency: "USD", merchant: "OpenAI", dueDate: "2026-12-30"))
+        )
+        XCTAssertEqual(vm.totalBillsFormatted, "$19.99")
+
+        // 3. syncAllAccounts preserves errorMessage across loadInitial(preservingError: true)
+        await vm.syncAllAccounts(keychainStore: EmptyMockKeychainStore(), fullSync: false)
+        XCTAssertNotNil(vm.errorMessage)
+        XCTAssertTrue(vm.errorMessage?.contains("缺少钥匙串凭据") == true)
+    }
+}
+
+private final class EmptyMockKeychainStore: KeychainStoreProtocol {
+    func saveOAuthTokens(_ tokens: OAuthTokens, accountId: String) throws {}
+    func loadOAuthTokens(accountId: String) throws -> OAuthTokens? { nil }
+    func savePassword(_ password: String, accountId: String) throws {}
+    func loadPassword(accountId: String) throws -> String? { nil }
+    func deleteCredential(accountId: String) throws {}
 }

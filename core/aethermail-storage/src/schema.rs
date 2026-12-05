@@ -91,6 +91,9 @@ CREATE INDEX IF NOT EXISTS idx_messages_starred_keyset
 CREATE INDEX IF NOT EXISTS idx_messages_folder_read
     ON messages(folder_id, is_read, received_at_ms DESC, id DESC);
 
+CREATE INDEX IF NOT EXISTS idx_messages_account_read_date
+    ON messages(account_id, is_read, received_at_ms DESC, id DESC);
+
 CREATE INDEX IF NOT EXISTS idx_messages_thread
     ON messages(thread_id, received_at_ms ASC, id ASC);
 
@@ -143,12 +146,13 @@ pub fn map_sqlite_err(err: rusqlite::Error) -> CoreError {
 
 /// Applies required SQLite WAL and durability pragmas for a connection.
 pub fn configure_connection(conn: &Connection, read_only: bool) -> CoreResult<()> {
-    conn.busy_timeout(std::time::Duration::from_millis(5_000))
+    conn.busy_timeout(std::time::Duration::from_millis(10_000))
         .map_err(map_sqlite_err)?;
     let mut sql = String::from(
         "PRAGMA foreign_keys = ON;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -16384;",
+         PRAGMA cache_size = -16384;
+         PRAGMA mmap_size = 268435456;",
     );
     if read_only {
         sql.push_str("\nPRAGMA query_only = ON;");

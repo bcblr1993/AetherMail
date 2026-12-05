@@ -56,6 +56,7 @@ pub fn begin_oauth2_pkce(
         qp.append_pair("code_challenge", &challenge);
         qp.append_pair("code_challenge_method", "S256");
         qp.append_pair("access_type", "offline");
+        qp.append_pair("prompt", "consent");
     }
 
     Ok(OAuth2BeginResult {

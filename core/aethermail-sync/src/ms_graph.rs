@@ -177,7 +177,7 @@ async fn sync_ms_graph_inner(
         .value
         .into_iter()
         .map(|f| Folder {
-            id: format!("{}:{}", account.id, f.id),
+            id: format!("{}::{}", account.id, f.id),
             account_id: account.id.clone(),
             role: map_graph_role(&f.id, &f.display_name),
             remote_id: f.id,

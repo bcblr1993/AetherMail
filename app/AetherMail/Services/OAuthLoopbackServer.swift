@@ -101,6 +101,13 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
             }
             let raw = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
             let outcome = Self.parseHTTPRequest(raw)
+            if case .ignored = outcome {
+                let notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                conn.send(content: Data(notFound.utf8), completion: .contentProcessed { _ in
+                    conn.cancel()
+                })
+                return
+            }
 
             let htmlBody: String
             switch outcome {
@@ -118,6 +125,8 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
                 <h2>授权未完成</h2><p>\(err.localizedDescription)</p>
                 </body></html>
                 """
+            case .ignored:
+                htmlBody = ""
             }
             let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(htmlBody.utf8.count)\r\nConnection: close\r\n\r\n\(htmlBody)"
             conn.send(content: Data(response.utf8), completion: .contentProcessed { _ in
@@ -129,6 +138,8 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
                 self.resolve(with: .success(res))
             case let .failure(err):
                 self.resolve(with: .failure(err))
+            case .ignored:
+                break
             }
         }
     }
@@ -175,7 +186,13 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
         cont?.resume(with: result)
     }
 
-    private static func parseHTTPRequest(_ raw: String) -> Result<OAuthCallbackResult, OAuthLoopbackError> {
+    private enum ParsedHTTPOutcome {
+        case success(OAuthCallbackResult)
+        case failure(OAuthLoopbackError)
+        case ignored
+    }
+
+    private static func parseHTTPRequest(_ raw: String) -> ParsedHTTPOutcome {
         let firstLine = raw.split(separator: "\r\n", maxSplits: 1).first
             ?? raw.split(separator: "\n", maxSplits: 1).first
             ?? ""
@@ -186,6 +203,10 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
         let target = String(parts[1])
         guard let components = URLComponents(string: "http://127.0.0.1\(target)") else {
             return .failure(.missingCode("invalid callback URL"))
+        }
+        // Ignore browser preflight/favicon requests that do not target /callback.
+        if components.path != "/callback" {
+            return .ignored
         }
         let items = components.queryItems ?? []
         if let err = items.first(where: { $0.name == "error" })?.value {

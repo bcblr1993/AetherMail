@@ -6,14 +6,19 @@ import UserNotifications
 public final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
     public static let shared = NotificationService()
     private nonisolated static let otpCategoryId = "AETHERMAIL_OTP_CATEGORY"
+    private nonisolated static let mailCategoryId = "AETHERMAIL_MAIL_CATEGORY"
     private nonisolated static let copyOtpActionId = "COPY_OTP_ACTION"
+    private nonisolated static let markReadActionId = "MARK_READ_ACTION"
+
+    public var onOpenMessage: (@MainActor (String) -> Void)?
+    public var onMarkRead: (@MainActor (String) -> Void)?
+    private var notifiedMessageIds: Set<String> = []
 
     private override init() {
         super.init()
     }
 
     public func configureIfAvailable() {
-        // Guard against test hosts or unsigned CLI runs without a bundle identifier
         guard Bundle.main.bundleIdentifier != nil else { return }
         let center = UNUserNotificationCenter.current()
         center.delegate = self
@@ -22,13 +27,24 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
             title: "一键复制验证码",
             options: []
         )
-        let category = UNNotificationCategory(
+        let markReadAction = UNNotificationAction(
+            identifier: Self.markReadActionId,
+            title: "标为已读",
+            options: []
+        )
+        let otpCategory = UNNotificationCategory(
             identifier: Self.otpCategoryId,
-            actions: [copyAction],
+            actions: [copyAction, markReadAction],
             intentIdentifiers: [],
             options: []
         )
-        center.setNotificationCategories([category])
+        let mailCategory = UNNotificationCategory(
+            identifier: Self.mailCategoryId,
+            actions: [markReadAction],
+            intentIdentifiers: [],
+            options: []
+        )
+        center.setNotificationCategories([otpCategory, mailCategory])
     }
 
     public func requestAuthorization() async {
@@ -36,13 +52,22 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
         _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
     }
 
+    public func updateDockBadge(unreadCount: Int) {
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        NSApp.dockTile.badgeLabel = unreadCount > 0 ? "\(unreadCount)" : nil
+    }
+
     public func notifyOtpDetected(code: String, serviceName: String?, messageId: String) async {
         guard Bundle.main.bundleIdentifier != nil else { return }
+        notifiedMessageIds.insert(messageId)
         let content = UNMutableNotificationContent()
         content.title = "验证码：\(code)"
         content.subtitle = serviceName ?? "AetherMail 智能提取"
         content.body = "点击「一键复制验证码」即可快速粘贴使用"
         content.sound = .default
+        if #available(macOS 12.0, *) {
+            content.interruptionLevel = .timeSensitive
+        }
         content.categoryIdentifier = Self.otpCategoryId
         content.userInfo = ["otp_code": code, "message_id": messageId]
 
@@ -54,16 +79,69 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
         try? await UNUserNotificationCenter.current().add(request)
     }
 
+    public func notifyNewMessage(
+        from: String,
+        subject: String,
+        snippet: String,
+        accountName: String?,
+        messageId: String
+    ) async {
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        guard !notifiedMessageIds.contains(messageId) else { return }
+        notifiedMessageIds.insert(messageId)
+        if notifiedMessageIds.count > 1000 {
+            notifiedMessageIds.removeAll()
+            notifiedMessageIds.insert(messageId)
+        }
+
+        let content = UNMutableNotificationContent()
+        content.title = from.isEmpty ? "新邮件" : from
+        content.subtitle = accountName.map { "\($0) · \(subject)" } ?? subject
+        content.body = snippet.isEmpty ? subject : snippet
+        content.sound = .default
+        content.categoryIdentifier = Self.mailCategoryId
+        content.userInfo = ["message_id": messageId]
+
+        let request = UNNotificationRequest(
+            identifier: "mail-\(messageId)",
+            content: content,
+            trigger: nil
+        )
+        try? await UNUserNotificationCenter.current().add(request)
+    }
+
+    // Ensure banners & sounds still appear when AetherMail is active in the foreground.
+    nonisolated public func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound, .badge, .list])
+    }
+
     nonisolated public func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
+        let userInfo = response.notification.request.content.userInfo
+        let messageId = userInfo["message_id"] as? String
         if response.actionIdentifier == Self.copyOtpActionId,
-           let code = response.notification.request.content.userInfo["otp_code"] as? String {
+           let code = userInfo["otp_code"] as? String {
             Task { @MainActor in
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(code, forType: .string)
+            }
+        } else if response.actionIdentifier == Self.markReadActionId,
+                  let messageId {
+            Task { @MainActor in
+                self.onMarkRead?(messageId)
+            }
+        } else if response.actionIdentifier == UNNotificationDefaultActionIdentifier,
+                  let messageId {
+            Task { @MainActor in
+                NSApp.activate(ignoringOtherApps: true)
+                self.onOpenMessage?(messageId)
             }
         }
         completionHandler()

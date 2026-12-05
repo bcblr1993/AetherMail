@@ -287,6 +287,15 @@ private final class CoreHandleBox: @unchecked Sendable {
         return Data(jsonString.utf8)
     }
 
+    func waitEvents(maxEvents: UInt32, timeoutMs: UInt32) throws -> Data {
+        guard let ptr = aether_wait_events(pointer, maxEvents, timeoutMs) else {
+            return Data("[]".utf8)
+        }
+        defer { aether_free_string(ptr) }
+        let jsonString = String(cString: ptr)
+        return Data(jsonString.utf8)
+    }
+
     deinit {
         aether_destroy(pointer)
     }
@@ -481,17 +490,38 @@ public final class AetherCoreClient: CoreClientProtocol, Sendable {
         }
     }
 
-    public func eventStream(pollIntervalNanoseconds: UInt64 = 250_000_000) -> AsyncStream<CoreEvent> {
-        AsyncStream { continuation in
+    public func waitEvents(maxEvents: UInt32, timeoutMs: UInt32) async throws -> [CoreEvent] {
+        let box = self.handleBox
+        let data: Data = try await withCheckedThrowingContinuation { continuation in
+            ffiQueue.async {
+                do {
+                    let eventData = try box.waitEvents(maxEvents: maxEvents, timeoutMs: timeoutMs)
+                    continuation.resume(returning: eventData)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+        do {
+            return try CoreJSON.makeDecoder().decode([CoreEvent].self, from: data)
+        } catch {
+            throw CoreClientError.decodingFailed(error.localizedDescription)
+        }
+    }
+
+    public func eventStream(pollIntervalNanoseconds: UInt64 = 5_000_000_000) -> AsyncStream<CoreEvent> {
+        let timeoutMs = UInt32(max(250, min(pollIntervalNanoseconds / 1_000_000, 10_000)))
+        return AsyncStream { continuation in
             let task = Task { [weak self] in
                 while !Task.isCancelled {
                     guard let self else { break }
-                    if let events = try? await self.pollEvents(maxEvents: 64) {
+                    if let events = try? await self.waitEvents(maxEvents: 64, timeoutMs: timeoutMs) {
                         for event in events {
                             continuation.yield(event)
                         }
+                    } else {
+                        try? await Task.sleep(nanoseconds: 250_000_000)
                     }
-                    try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
                 }
                 continuation.finish()
             }

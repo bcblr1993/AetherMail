@@ -701,3 +701,189 @@ fn sy05_tls_connector_initializes_without_crypto_provider_panic() {
     aethermail_sync::tls::build_tls_connector()
         .expect("TLS connector should initialize cleanly without CryptoProvider panic");
 }
+
+#[tokio::test]
+async fn sy06_imap_unquoted_list_and_batched_body_peek_and_local_tls() {
+    // 1. Test unquoted LIST delimiter handling (`"/" INBOX`), \Noselect filtering, and BODY.PEEK[]
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let saw_body_peek = Arc::new(Mutex::new(false));
+    let saw_rfc822_mark_seen = Arc::new(Mutex::new(false));
+    let peek_flag = Arc::clone(&saw_body_peek);
+    let rfc822_flag = Arc::clone(&saw_rfc822_mark_seen);
+
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let (r, mut w) = stream.into_split();
+            let mut reader = BufReader::new(r);
+            let _ = w.write_all(b"* OK Ready\r\n").await;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let trimmed = line.trim();
+                let mut parts = trimmed.splitn(2, ' ');
+                let tag = parts.next().unwrap_or("A0");
+                let upper = parts.next().unwrap_or("").to_ascii_uppercase();
+                if upper.starts_with("CAPABILITY") {
+                    let _ = w.write_all(format!("* CAPABILITY IMAP4rev1\r\n{tag} OK\r\n").as_bytes()).await;
+                } else if upper.starts_with("LOGIN") {
+                    let _ = w.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await;
+                } else if upper.starts_with("LIST") {
+                    let resp = format!(
+                        "* LIST (\\Noselect \\HasChildren) \"/\" \"[Gmail]\"\r\n\
+                         * LIST (\\HasNoChildren) \"/\" INBOX\r\n\
+                         * LIST (\\HasNoChildren \\Sent) \"/\" \"Sent Messages\"\r\n\
+                         {tag} OK LIST\r\n"
+                    );
+                    let _ = w.write_all(resp.as_bytes()).await;
+                } else if upper.starts_with("SELECT") {
+                    let _ = w.write_all(format!("{tag} OK [READ-WRITE] SELECT\r\n").as_bytes()).await;
+                } else if upper.starts_with("UID SEARCH") {
+                    if upper.contains("ALL") {
+                        let _ = w.write_all(format!("* SEARCH 11 12\r\n{tag} OK\r\n").as_bytes()).await;
+                    } else {
+                        let _ = w.write_all(format!("* SEARCH\r\n{tag} OK\r\n").as_bytes()).await;
+                    }
+                } else if upper.starts_with("UID FETCH") {
+                    if upper.contains("BODY.PEEK[]") {
+                        *peek_flag.lock().unwrap() = true;
+                    }
+                    if upper.contains("RFC822") {
+                        *rfc822_flag.lock().unwrap() = true;
+                    }
+                    let body = b"From: Alice <a@test.com>\r\nSubject: Batch Test\r\n\r\nHello unread mail";
+                    if upper.contains("11,12") {
+                        let hdr11 = format!("* 1 FETCH (UID 11 FLAGS () INTERNALDATE \"05-Dec-2026 10:00:00 +0800\" BODY[] {{{}}}\r\n", body.len());
+                        let _ = w.write_all(hdr11.as_bytes()).await;
+                        let _ = w.write_all(body).await;
+                        let _ = w.write_all(b")\r\n").await;
+                        let hdr12 = format!("* 2 FETCH (UID 12 FLAGS (\\Flagged) BODY[] {{{}}}\r\n", body.len());
+                        let _ = w.write_all(hdr12.as_bytes()).await;
+                        let _ = w.write_all(body).await;
+                        let _ = w.write_all(format!(")\r\n{tag} OK UID FETCH\r\n").as_bytes()).await;
+                    } else {
+                        let _ = w.write_all(format!("{tag} OK UID FETCH\r\n").as_bytes()).await;
+                    }
+                } else if upper.starts_with("LOGOUT") {
+                    let _ = w.write_all(format!("{tag} OK LOGOUT\r\n").as_bytes()).await;
+                    break;
+                } else {
+                    let _ = w.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                }
+            }
+        }
+    });
+
+    let coordinator = MailSyncCoordinator::new();
+    let account = imap_account(ProviderKind::CustomIMAP, port, 0);
+    let creds = CredentialPayload::Password {
+        username: "u@test.com".into(),
+        secret: "sec".into(),
+    };
+    let out = coordinator
+        .sync_account_with_options(&account, &creds, &SyncOptions::default(), None)
+        .await
+        .expect("unquoted LIST + batched BODY.PEEK[] sync should succeed");
+
+    assert!(*saw_body_peek.lock().unwrap(), "must fetch using BODY.PEEK[]");
+    assert!(!*saw_rfc822_mark_seen.lock().unwrap(), "must NOT use RFC822 which marks unread messages Seen");
+    assert!(!out.folders.iter().any(|f| f.remote_id == "[Gmail]" || f.remote_id == "/"));
+    let inbox = out.folders.iter().find(|f| f.role == FolderRole::Inbox).expect("unquoted INBOX parsed");
+    assert_eq!(inbox.remote_id, "INBOX");
+    assert_eq!(inbox.id, format!("{}::INBOX", account.id));
+    assert!(out.fetched_messages.iter().any(|m| m.uid == Some(11) && !m.is_read));
+    assert!(out.fetched_messages.iter().any(|m| m.uid == Some(12) && m.is_starred));
+}
+
+#[tokio::test]
+async fn sy07_http_connect_proxy_and_scutil_parser_and_local_tls_server() {
+    // Verify scutil --proxy parsing
+    let scutil_out = "<dictionary> {\n  HTTPEnable : 1\n  HTTPProxy : 127.0.0.1\n  HTTPPort : 7890\n  HTTPSEnable : 1\n  HTTPSProxy : 127.0.0.1\n  HTTPSPort : 7890\n  SOCKSEnable : 1\n  SOCKSProxy : 127.0.0.1\n  SOCKSPort : 7891\n}\n";
+    let parsed = aethermail_sync::tls::parse_scutil_proxy_output(scutil_out);
+    assert_eq!(parsed.http_or_https.as_ref().map(|p| (p.host.as_str(), p.port)), Some(("127.0.0.1", 7890)));
+    assert_eq!(parsed.socks5.as_ref().map(|p| (p.host.as_str(), p.port)), Some(("127.0.0.1", 7891)));
+
+    // Spin up a local TLS echo server (via rcgen + tokio-rustls) AND an HTTP CONNECT proxy
+    aethermail_sync::tls::ensure_tls_provider_installed();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
+    let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+        rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()),
+    );
+    let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der.clone()], key_der)
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+    let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_port = tls_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((sock, _)) = tls_listener.accept().await {
+            if let Ok(mut tls_stream) = acceptor.accept(sock).await {
+                let _ = tls_stream.write_all(b"* OK Local Real TLS Ready\r\n").await;
+            }
+        }
+    });
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((client_sock, _)) = proxy_listener.accept().await {
+            let (cr, mut cw) = client_sock.into_split();
+            let mut br = BufReader::new(cr);
+            let mut req_line = String::new();
+            let _ = br.read_line(&mut req_line).await;
+            loop {
+                let mut h = String::new();
+                if br.read_line(&mut h).await.unwrap_or(0) == 0 || h.trim().is_empty() {
+                    break;
+                }
+            }
+            let _ = cw.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await;
+            let mut client_tcp = br.into_inner().reunite(cw).unwrap();
+            if let Ok(mut target_tcp) = tokio::net::TcpStream::connect(("127.0.0.1", tls_port)).await {
+                let _ = tokio::io::copy_bidirectional(&mut client_tcp, &mut target_tcp).await;
+            }
+        }
+    });
+
+    let tunneled = aethermail_sync::tls::connect_via_http_proxy(
+        &aethermail_sync::tls::ProxyEndpoint {
+            host: "127.0.0.1".to_string(),
+            port: proxy_port,
+            username: None,
+            password: None,
+        },
+        "localhost",
+        tls_port,
+    )
+    .await
+    .expect("HTTP CONNECT tunnel should succeed");
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert_der).unwrap();
+    let client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+    let mut tls_client = connector
+        .connect(rustls::pki_types::ServerName::try_from("localhost").unwrap(), tunneled)
+        .await
+        .expect("Real TLS handshake over HTTP CONNECT proxy should succeed");
+    let mut br = BufReader::new(&mut tls_client);
+    let mut greeting = String::new();
+    br.read_line(&mut greeting).await.unwrap();
+    assert_eq!(greeting.trim(), "* OK Local Real TLS Ready");
+}

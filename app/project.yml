@@ -24,13 +24,10 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.aethermail.app
-        MARKETING_VERSION: "1.2.1"
-        CURRENT_PROJECT_VERSION: "4"
+        MARKETING_VERSION: "1.3.0"
+        CURRENT_PROJECT_VERSION: "5"
         INFOPLIST_KEY_CFBundleDisplayName: AetherMail
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
-        INFOPLIST_KEY_AetherMailUpdateFeedURL: "https://github.com/bcblr1993/AetherMail/releases/latest/download/appcast.json"
-        INFOPLIST_KEY_AetherMailGitHubReleasesURL: "https://api.github.com/repos/bcblr1993/AetherMail/releases/latest"
-        INFOPLIST_KEY_AetherMailExpectedTeamID: "5984KQD4D7"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: YES
         ENABLE_HARDENED_RUNTIME: YES
@@ -48,6 +45,15 @@ targets:
           - "CoreFoundation"
           - "-framework"
           - "SystemConfiguration"
+    info:
+      path: AetherMail/Info.plist
+      properties:
+        CFBundleDisplayName: AetherMail
+        LSApplicationCategoryType: public.app-category.productivity
+        AetherMailUpdateFeedURL: "https://github.com/bcblr1993/AetherMail/releases/latest/download/appcast.json"
+        AetherMailGitHubReleasesURL: "https://api.github.com/repos/bcblr1993/AetherMail/releases/latest"
+        AetherMailExpectedTeamID: "5984KQD4D7"
+        AetherMailUpdateChannel: "stable"
   AetherMailTests:
     type: bundle.unit-test
     platform: macOS

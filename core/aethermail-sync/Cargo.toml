@@ -21,3 +21,6 @@ tokio-rustls.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+rcgen = "0.13"

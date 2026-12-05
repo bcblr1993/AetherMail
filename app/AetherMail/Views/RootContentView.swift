@@ -1,4 +1,5 @@
 import AppKit
+import Network
 import Observation
 import SwiftUI
 
@@ -11,6 +12,7 @@ public final class AppController {
     public let keychainStore: KeychainStore
     public let sanitizer: HTMLSanitizer
     public let updater: AppUpdaterService
+    public let avatarService: AccountAvatarService
     public var isDemoMode: Bool
     public var syncIntervalSeconds: Int {
         didSet { UserDefaults.standard.set(syncIntervalSeconds, forKey: Self.syncIntervalKey) }
@@ -25,34 +27,53 @@ public final class AppController {
     private let draftStorage: FileDraftStorage
     private var eventLoopTask: Task<Void, Never>?
     private var backgroundSyncTask: Task<Void, Never>?
+    private var pathMonitor: NWPathMonitor?
+    private var wakeObserver: NSObjectProtocol?
+    private var wakeReconnectTask: Task<Void, Never>?
+    private var hasCompletedInitialSync = false
 
     public init(seedDemo: Bool = CommandLine.arguments.contains("--seed-demo")) {
         self.keychainStore = KeychainStore()
         self.sanitizer = HTMLSanitizer()
         self.updater = AppUpdaterService()
+        self.avatarService = AccountAvatarService()
         self.isDemoMode = seedDemo
         let savedInterval = UserDefaults.standard.object(forKey: Self.syncIntervalKey) as? Int
-        self.syncIntervalSeconds = savedInterval ?? 180
+        self.syncIntervalSeconds = savedInterval ?? 60
 
-        let supportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let appDir = supportDir.appendingPathComponent("AetherMail", isDirectory: true)
-        let dataDir = appDir.appendingPathComponent("data", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
-        self.draftStorage = FileDraftStorage(fileURL: appDir.appendingPathComponent("draft.json"))
+        let dataDir: URL
+        if let dirFlagIdx = CommandLine.arguments.firstIndex(of: "--data-dir"),
+           dirFlagIdx + 1 < CommandLine.arguments.count {
+            dataDir = URL(fileURLWithPath: CommandLine.arguments[dirFlagIdx + 1], isDirectory: true)
+            let appDir = dataDir.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+            self.draftStorage = FileDraftStorage(fileURL: appDir.appendingPathComponent("draft.json"))
+        } else {
+            let supportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            let appDir = supportDir.appendingPathComponent("AetherMail", isDirectory: true)
+            dataDir = appDir.appendingPathComponent("data", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+            self.draftStorage = FileDraftStorage(fileURL: appDir.appendingPathComponent("draft.json"))
+        }
 
         let client: any CoreClientProtocol
+        var initFailure: String?
         if seedDemo {
             client = DemoCoreClient()
-        } else if let live = try? AetherCoreClient(config: CoreConfig(dataDir: dataDir.path, logLevel: "info", enableSearch: true)) {
-            client = live
         } else {
-            client = DemoCoreClient()
-            self.isDemoMode = true
+            do {
+                client = try AetherCoreClient(config: CoreConfig(dataDir: dataDir.path, logLevel: "info", enableSearch: true))
+            } catch {
+                client = DemoCoreClient()
+                initFailure = "本地存储引擎初始化失败：\(error.localizedDescription)"
+            }
         }
 
         self.coreClient = client
-        self.inboxVM = InboxViewModel(coreClient: client)
+        let vm = InboxViewModel(coreClient: client)
+        vm.errorMessage = initFailure
+        self.inboxVM = vm
         self.searchVM = SearchViewModel(coreClient: client)
         self.rulesVM = RulesViewModel(coreClient: client)
         self.composeVM = ComposeViewModel(coreClient: client, draftStorage: draftStorage)
@@ -60,16 +81,38 @@ public final class AppController {
 
     public func bootstrap() async {
         NotificationService.shared.configureIfAvailable()
-        await inboxVM.loadInitial()
+        NotificationService.shared.onOpenMessage = { [weak self] messageId in
+            guard let self else { return }
+            Task { await self.inboxVM.selectMessage(id: messageId) }
+        }
+        NotificationService.shared.onMarkRead = { [weak self] messageId in
+            guard let self else { return }
+            Task {
+                try? await self.coreClient.mutateMessages(messageIds: [messageId], mutation: .markRead(true))
+                await self.inboxVM.loadInitial(preservingError: true)
+                NotificationService.shared.updateDockBadge(unreadCount: self.inboxVM.unreadTotalCount)
+            }
+        }
+
+        await inboxVM.loadInitial(preservingError: inboxVM.errorMessage != nil)
         await rulesVM.loadRules()
+        hasCompletedInitialSync = !inboxVM.messages.isEmpty
+        NotificationService.shared.updateDockBadge(unreadCount: inboxVM.unreadTotalCount)
         startEventLoop()
         restartBackgroundSyncLoop()
+        installWakeAndNetworkMonitors()
 
         if !CommandLine.arguments.contains("--capture-ui") {
-            if !isDemoMode && inboxVM.accounts.isEmpty {
+            if !isDemoMode {
+                AppUpdaterService.clearPendingUpdateMarker()
+            }
+            if !isDemoMode && !inboxVM.accounts.isEmpty {
+                Task {
+                    await NotificationService.shared.requestAuthorization()
+                    await syncNow()
+                }
+            } else if !isDemoMode && inboxVM.accounts.isEmpty {
                 showAddAccountModal = true
-            } else if !isDemoMode && !inboxVM.accounts.isEmpty {
-                Task { await syncNow() }
             }
             if updater.autoCheckOnLaunch {
                 Task { await updater.checkForUpdates(userInitiated: false) }
@@ -78,6 +121,8 @@ public final class AppController {
     }
 
     public func switchToDemoMode() async {
+        backgroundSyncTask?.cancel()
+        backgroundSyncTask = nil
         let demo = DemoCoreClient()
         self.coreClient = demo
         self.isDemoMode = true
@@ -87,6 +132,7 @@ public final class AppController {
         self.composeVM = ComposeViewModel(coreClient: demo, draftStorage: draftStorage)
         await inboxVM.loadInitial()
         await rulesVM.loadRules()
+        NotificationService.shared.updateDockBadge(unreadCount: inboxVM.unreadTotalCount)
         startEventLoop()
         inboxVM.toastMessage = "已加载示例数据（Gmail · QQ 邮箱 · Outlook）"
     }
@@ -169,9 +215,46 @@ public final class AppController {
         }
     }
 
+    private func installWakeAndNetworkMonitors() {
+        guard !CommandLine.arguments.contains("--capture-ui") else { return }
+        if wakeObserver == nil {
+            wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.scheduleReconnectSync()
+                }
+            }
+        }
+        if pathMonitor == nil {
+            let monitor = NWPathMonitor()
+            monitor.pathUpdateHandler = { [weak self] path in
+                if path.status == .satisfied {
+                    Task { @MainActor [weak self] in
+                        self?.scheduleReconnectSync()
+                    }
+                }
+            }
+            monitor.start(queue: DispatchQueue(label: "com.aethermail.netmonitor"))
+            pathMonitor = monitor
+        }
+    }
+
+    private func scheduleReconnectSync() {
+        guard !isDemoMode, !inboxVM.accounts.isEmpty else { return }
+        wakeReconnectTask?.cancel()
+        wakeReconnectTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            await self.inboxVM.syncAllAccounts(keychainStore: self.keychainStore, fullSync: false)
+        }
+    }
+
     private func startEventLoop() {
         eventLoopTask?.cancel()
-        let stream = coreClient.eventStream(pollIntervalNanoseconds: 300_000_000)
+        let stream = coreClient.eventStream(pollIntervalNanoseconds: 5_000_000_000)
         eventLoopTask = Task { [weak self] in
             for await event in stream {
                 guard let self, !Task.isCancelled else { break }
@@ -181,8 +264,32 @@ public final class AppController {
     }
 
     private func handleEvent(_ event: CoreEvent) async {
+        let existingIds = Set(inboxVM.messages.map(\.id))
         await inboxVM.handleCoreEvent(event)
         rulesVM.handleCoreEvent(event)
+        NotificationService.shared.updateDockBadge(unreadCount: inboxVM.unreadTotalCount)
+
+        if case let .messagesChanged(accountId, _, messageIds) = event,
+           hasCompletedInitialSync,
+           !CommandLine.arguments.contains("--capture-ui") {
+            let accName = inboxVM.accounts.first(where: { $0.id == accountId })?.displayName
+            let freshUnread = inboxVM.messages.filter { msg in
+                !msg.isRead && !existingIds.contains(msg.id) && messageIds.contains(msg.id)
+            }
+            for msg in freshUnread.prefix(3) {
+                let sender = msg.from.name?.isEmpty == false ? (msg.from.name ?? msg.from.address) : msg.from.address
+                await NotificationService.shared.notifyNewMessage(
+                    from: sender,
+                    subject: msg.subject,
+                    snippet: msg.snippet,
+                    accountName: accName,
+                    messageId: msg.id
+                )
+            }
+        } else if case .syncCompleted = event {
+            hasCompletedInitialSync = true
+        }
+
         if case let .extractionDetected(messageId, extraction) = event,
            case let .otp(otp) = extraction.data {
             await NotificationService.shared.notifyOtpDetected(
@@ -208,8 +315,12 @@ struct RootContentView: View {
                     SidebarPaneView(
                         inboxVM: controller.inboxVM,
                         rulesVM: controller.rulesVM,
+                        avatarService: controller.avatarService,
                         onOpenAddAccount: { controller.showAddAccountModal = true },
                         onSyncAccount: { acc in Task { await controller.syncSingleAccount(acc) } },
+                        onRenameAccount: { acc, newName in
+                            Task { await controller.inboxVM.renameAccount(id: acc.id, newName: newName) }
+                        },
                         onDeleteAccount: { acc in
                             Task { await controller.inboxVM.deleteAccount(id: acc.id, keychainStore: controller.keychainStore) }
                         }
@@ -268,9 +379,12 @@ struct RootContentView: View {
                         isPresented: $controller.showAddAccountModal,
                         coreClient: controller.coreClient,
                         keychainStore: controller.keychainStore,
+                        avatarService: controller.avatarService,
                         existingAccounts: controller.inboxVM.accounts,
                         onAccountAdded: {
+                            await NotificationService.shared.requestAuthorization()
                             await controller.inboxVM.loadInitial()
+                            NotificationService.shared.updateDockBadge(unreadCount: controller.inboxVM.unreadTotalCount)
                         },
                         onLoadDemoData: {
                             Task {
@@ -593,11 +707,11 @@ struct RootContentView: View {
         controller.showAddAccountModal = false
 
         controller.updater.state = .available(AppcastManifest(
-            version: "1.2.2",
-            build: 5,
+            version: "1.3.1",
+            build: 6,
             releaseDate: "2026-12-06T12:00:00Z",
             notesMarkdown: "- 优化百万级本地索引内存占用\n- 增强 QQ 邮箱 IMAP IDLE 断线重连稳定性",
-            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v1.2.2/AetherMail-1.2.2-arm64.zip",
+            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v1.3.1/AetherMail-1.3.1-arm64.zip",
             sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             sizeBytes: 17_400_000,
             minMacos: "15.0"
@@ -613,16 +727,18 @@ struct RootContentView: View {
     }
 
     private func captureMainWindow(to url: URL) {
-        guard let window = NSApp.windows.first(where: { $0.isVisible && $0.frame.width >= 800 }),
-              let view = window.contentView?.superview ?? window.contentView else {
-            return
-        }
-        view.layoutSubtreeIfNeeded()
-        let bounds = view.bounds
-        guard let rep = view.bitmapImageRepForCachingDisplay(in: bounds) else { return }
-        view.cacheDisplay(in: bounds, to: rep)
-        if let pngData = rep.representation(using: .png, properties: [:]) {
-            try? pngData.write(to: url)
+        autoreleasepool {
+            guard let window = NSApp.windows.first(where: { $0.isVisible && $0.frame.width >= 800 }),
+                  let view = window.contentView?.superview ?? window.contentView else {
+                return
+            }
+            view.layoutSubtreeIfNeeded()
+            let bounds = view.bounds
+            guard let rep = view.bitmapImageRepForCachingDisplay(in: bounds) else { return }
+            view.cacheDisplay(in: bounds, to: rep)
+            if let pngData = rep.representation(using: .png, properties: [:]) {
+                try? pngData.write(to: url)
+            }
         }
     }
 }
@@ -632,11 +748,21 @@ struct MenuBarHelperView: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        let unreadCount = controller.inboxVM.messages.filter { !$0.isRead }.count
-        let latestOtp = controller.inboxVM.extractionsByMessageId.values.compactMap { ext -> OtpExtraction? in
-            if case let .otp(otp) = ext.data { return otp }
-            return nil
-        }.first
+        let unreadCount = controller.inboxVM.unreadTotalCount
+        let latestOtp: OtpExtraction? = {
+            let latestMsg = controller.inboxVM.messages
+                .filter { $0.category == .otp }
+                .max(by: { $0.receivedAt < $1.receivedAt })
+            if let latestMsg,
+               let ext = controller.inboxVM.extractionsByMessageId[latestMsg.id],
+               case let .otp(otp) = ext.data {
+                return otp
+            }
+            return controller.inboxVM.extractionsByMessageId.values.compactMap { ext -> OtpExtraction? in
+                if case let .otp(otp) = ext.data { return otp }
+                return nil
+            }.first
+        }()
 
         VStack(alignment: .leading, spacing: 8) {
             Text("AetherMail 后台收信助手")

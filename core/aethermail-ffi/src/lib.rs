@@ -111,6 +111,7 @@ pub unsafe extern "C" fn aether_destroy(handle: *mut AetherCoreHandle) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if !handle.is_null() {
             unsafe {
+                (*handle).runtime.shutdown();
                 drop(Box::from_raw(handle));
             }
         }
@@ -211,6 +212,25 @@ pub unsafe extern "C" fn aether_poll_events(
         }
         let core_ref = unsafe { &*handle };
         let events = core_ref.runtime.poll_events(max_events);
+        to_c_string(serde_json::to_string(&events).unwrap_or_else(|_| "[]".to_string()))
+    }));
+
+    result.unwrap_or_else(|_| to_c_string("[]".to_string()))
+}
+
+/// Waits up to `timeout_ms` for at least one queued `CoreEvent` and returns up to `max_events` items as JSON.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_wait_events(
+    handle: *mut AetherCoreHandle,
+    max_events: u32,
+    timeout_ms: u32,
+) -> *mut c_char {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return to_c_string("[]".to_string());
+        }
+        let core_ref = unsafe { &*handle };
+        let events = core_ref.runtime.wait_events(max_events, timeout_ms);
         to_c_string(serde_json::to_string(&events).unwrap_or_else(|_| "[]".to_string()))
     }));
 

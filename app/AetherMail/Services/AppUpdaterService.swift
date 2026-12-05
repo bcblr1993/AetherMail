@@ -172,6 +172,17 @@ public final class AppUpdaterService {
     private let userDefaults: UserDefaults
     private let targetAppURLProvider: @Sendable () -> URL
     private let githubFallbackURLString: String
+    private var isCheckInFlight = false
+    private var activeInstallTask: Task<Void, Never>?
+
+    public var isOperationActive: Bool {
+        switch state {
+        case .checking, .downloading, .verifying, .installing:
+            return true
+        default:
+            return false
+        }
+    }
 
     public init(
         currentVersion: String? = nil,
@@ -187,10 +198,10 @@ public final class AppUpdaterService {
         let info = Bundle.main.infoDictionary
         self.currentVersion = currentVersion
             ?? (info?["CFBundleShortVersionString"] as? String)
-            ?? "1.1.0"
+            ?? "1.3.0"
         self.currentBuild = currentBuild
-            ?? Int((info?["CFBundleVersion"] as? String) ?? "2")
-            ?? 2
+            ?? Int((info?["CFBundleVersion"] as? String) ?? "5")
+            ?? 5
         self.expectedTeamID = expectedTeamID
             ?? (info?["AetherMailExpectedTeamID"] as? String)
             ?? Self.defaultExpectedTeamID
@@ -228,6 +239,36 @@ public final class AppUpdaterService {
     }
 
     public func checkForUpdates(userInitiated: Bool) async {
+        // Never interrupt an active download/verification/install or run duplicate checks.
+        if activeInstallTask != nil {
+            if userInitiated {
+                isPresented = true
+            }
+            return
+        }
+        switch state {
+        case .downloading, .verifying, .readyToInstall, .installing:
+            if userInitiated {
+                isPresented = true
+            }
+            return
+        case .checking:
+            if userInitiated {
+                isPresented = true
+            }
+            return
+        default:
+            break
+        }
+        guard !isCheckInFlight else {
+            if userInitiated {
+                isPresented = true
+            }
+            return
+        }
+
+        isCheckInFlight = true
+        defer { isCheckInFlight = false }
         state = .checking
         if userInitiated {
             isPresented = true
@@ -340,7 +381,7 @@ public final class AppUpdaterService {
         }
 
         let targetApp = targetAppURLProvider()
-        if targetApp.path.hasPrefix("/Volumes/") {
+        if targetApp.path.hasPrefix("/Volumes/") || targetApp.path.contains("/AppTranslocation/") {
             throw UpdaterError.readOnlyInstallVolume(targetApp.path)
         }
 
@@ -351,58 +392,80 @@ public final class AppUpdaterService {
         let ext = downloadURL.pathExtension.lowercased() == "dmg" ? "dmg" : "zip"
         let archiveURL = workDir.appendingPathComponent("AetherMail-update.\(ext)")
 
-        state = .downloading(progress: 0.0)
-        try await downloadFile(from: downloadURL, to: archiveURL, expectedBytes: manifest.sizeBytes)
+        do {
+            state = .downloading(progress: 0.0)
+            try await downloadFile(from: downloadURL, to: archiveURL, expectedBytes: manifest.sizeBytes)
 
-        state = .verifying
-        let actualSha = try Self.sha256Hex(of: archiveURL)
-        let expectedSha = manifest.sha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard actualSha == expectedSha else {
+            state = .verifying
+            let actualSha = try Self.sha256Hex(of: archiveURL)
+            let expectedSha = manifest.sha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard actualSha == expectedSha else {
+                throw UpdaterError.checksumMismatch(expected: expectedSha, actual: actualSha)
+            }
+
+            let extractDir = workDir.appendingPathComponent("extracted", isDirectory: true)
+            try FileManager.default.createDirectory(at: extractDir, withIntermediateDirectories: true)
+
+            let extractedAppURL: URL
+            if ext == "zip" {
+                extractedAppURL = try await Self.extractZipAndLocateApp(archiveURL: archiveURL, into: extractDir)
+            } else {
+                extractedAppURL = try await Self.extractDmgAndLocateApp(dmgURL: archiveURL, into: extractDir)
+            }
+
+            if requireCodeSign {
+                try await Self.verifyCodeSignature(appURL: extractedAppURL, expectedTeamID: expectedTeamID)
+            }
+
+            state = .readyToInstall(manifest, appPath: extractedAppURL.path)
+            return extractedAppURL
+        } catch {
             try? FileManager.default.removeItem(at: workDir)
-            throw UpdaterError.checksumMismatch(expected: expectedSha, actual: actualSha)
+            throw error
         }
-
-        let extractDir = workDir.appendingPathComponent("extracted", isDirectory: true)
-        try FileManager.default.createDirectory(at: extractDir, withIntermediateDirectories: true)
-
-        let extractedAppURL: URL
-        if ext == "zip" {
-            extractedAppURL = try await Self.extractZipAndLocateApp(archiveURL: archiveURL, into: extractDir)
-        } else {
-            extractedAppURL = try await Self.extractDmgAndLocateApp(dmgURL: archiveURL, into: extractDir)
-        }
-
-        if requireCodeSign {
-            try await Self.verifyCodeSignature(appURL: extractedAppURL, expectedTeamID: expectedTeamID)
-        }
-
-        state = .readyToInstall(manifest, appPath: extractedAppURL.path)
-        return extractedAppURL
     }
 
     public func downloadAndInstallUpdate(autoRelaunch: Bool = true) async {
-        let manifest: AppcastManifest
-        switch state {
-        case let .available(m):
-            manifest = m
-        case let .readyToInstall(m, path):
-            await installExtractedApp(at: URL(fileURLWithPath: path), manifest: m, autoRelaunch: autoRelaunch)
-            return
-        default:
+        // Strict single-flight guard: only one download/install task may run at any time.
+        if let active = activeInstallTask {
+            isPresented = true
+            await active.value
             return
         }
-
-        do {
-            let extractedApp = try await downloadAndVerify(manifest)
-            await installExtractedApp(at: extractedApp, manifest: manifest, autoRelaunch: autoRelaunch)
-        } catch {
-            state = .failed(error.localizedDescription)
+        switch state {
+        case .downloading, .verifying, .installing:
+            isPresented = true
+            return
+        case let .readyToInstall(m, path):
+            let task = Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.installExtractedApp(at: URL(fileURLWithPath: path), manifest: m, autoRelaunch: autoRelaunch)
+            }
+            activeInstallTask = task
+            await task.value
+            activeInstallTask = nil
+            return
+        case let .available(manifest):
+            let task = Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    let extractedApp = try await self.downloadAndVerify(manifest)
+                    await self.installExtractedApp(at: extractedApp, manifest: manifest, autoRelaunch: autoRelaunch)
+                } catch {
+                    self.state = .failed(error.localizedDescription)
+                }
+            }
+            activeInstallTask = task
+            await task.value
+            activeInstallTask = nil
+        default:
+            return
         }
     }
 
     public func installExtractedApp(at extractedAppURL: URL, manifest: AppcastManifest, autoRelaunch: Bool = true) async {
         let targetApp = targetAppURLProvider()
-        if targetApp.path.hasPrefix("/Volumes/") {
+        if targetApp.path.hasPrefix("/Volumes/") || targetApp.path.contains("/AppTranslocation/") {
             state = .failed(UpdaterError.readOnlyInstallVolume(targetApp.path).localizedDescription)
             return
         }
@@ -431,44 +494,24 @@ public final class AppUpdaterService {
     private func downloadFile(from url: URL, to destination: URL, expectedBytes: UInt64?) async throws {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 120)
         req.setValue("AetherMail/\(currentVersion)", forHTTPHeaderField: "User-Agent")
-        let (asyncBytes, response) = try await urlSession.bytes(for: req)
-        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw UpdaterError.networkFailure("下载返回 HTTP \(http.statusCode)")
-        }
 
-        let totalBytes: Int64 = {
-            if response.expectedContentLength > 0 { return response.expectedContentLength }
-            if let exp = expectedBytes, exp > 0 { return Int64(exp) }
-            return -1
-        }()
-
-        FileManager.default.createFile(atPath: destination.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: destination)
-        defer { try? handle.close() }
-
-        var buffer = Data()
-        buffer.reserveCapacity(65_536)
-        var received: Int64 = 0
-        var lastReported = -1.0
-
-        for try await byte in asyncBytes {
-            buffer.append(byte)
-            received += 1
-            if buffer.count >= 65_536 {
-                try handle.write(contentsOf: buffer)
-                buffer.removeAll(keepingCapacity: true)
-                if totalBytes > 0 {
-                    let progress = min(1.0, Double(received) / Double(totalBytes))
-                    if progress - lastReported >= 0.02 {
-                        lastReported = progress
-                        state = .downloading(progress: progress)
-                    }
-                }
+        let (tempURL, response) = try await OffMainThreadDownloader.download(
+            request: req,
+            session: urlSession,
+            expectedBytes: expectedBytes
+        ) { [weak self] progress in
+            Task { @MainActor [weak self] in
+                guard let self, case .downloading = self.state else { return }
+                self.state = .downloading(progress: progress)
             }
         }
-        if !buffer.isEmpty {
-            try handle.write(contentsOf: buffer)
+
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            try? FileManager.default.removeItem(at: tempURL)
+            throw UpdaterError.networkFailure("下载返回 HTTP \(http.statusCode)")
         }
+        try? FileManager.default.removeItem(at: destination)
+        try FileManager.default.moveItem(at: tempURL, to: destination)
         state = .downloading(progress: 1.0)
     }
 
@@ -547,16 +590,40 @@ public final class AppUpdaterService {
         }
     }
 
+    public static func clearPendingUpdateMarker() {
+        let supportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let marker = supportDir.appendingPathComponent("AetherMail/.update_pending.json")
+        if let data = try? Data(contentsOf: marker),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: String],
+           let backupPath = json["backup_path"],
+           FileManager.default.fileExists(atPath: backupPath) {
+            try? FileManager.default.removeItem(atPath: backupPath)
+        }
+        try? FileManager.default.removeItem(at: marker)
+    }
+
     public static func launchAtomicSwapScript(
         newAppURL: URL,
         targetAppURL: URL,
         waitPID: Int32,
         relaunch: Bool
     ) throws {
-        let workRoot = newAppURL.deletingLastPathComponent().deletingLastPathComponent()
+        let workRoot = resolveUpdateWorkRoot(from: newAppURL)
         let scriptURL = workRoot.appendingPathComponent("apply_update.sh")
         let backupURL = targetAppURL.deletingLastPathComponent()
             .appendingPathComponent(".\(targetAppURL.lastPathComponent).backup-\(UUID().uuidString.prefix(6))")
+        let supportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let markerDir = supportDir.appendingPathComponent("AetherMail", isDirectory: true)
+        try? FileManager.default.createDirectory(at: markerDir, withIntermediateDirectories: true)
+        let pendingMarker = markerDir.appendingPathComponent(".update_pending.json")
+
+        let markerPayload = try JSONSerialization.data(withJSONObject: [
+            "target_path": targetAppURL.path,
+            "backup_path": backupURL.path
+        ])
+        try markerPayload.write(to: pendingMarker, options: .atomic)
 
         let waitSnippet = waitPID > 0
             ? """
@@ -565,7 +632,30 @@ public final class AppUpdaterService {
               done
               """
             : ""
-        let relaunchSnippet = relaunch ? "open -n \"$TARGET_APP\"" : ""
+        let relaunchSnippet = relaunch
+            ? """
+              open -n "$TARGET_APP" &
+              OPEN_OK=0
+              for _ in $(seq 1 25); do
+                if [ ! -e "$PENDING_MARKER" ]; then
+                  OPEN_OK=1
+                  break
+                fi
+                sleep 0.6
+              done
+              if [ "$OPEN_OK" -ne 1 ] && ! pgrep -f "$TARGET_APP/Contents/MacOS/AetherMail" >/dev/null 2>&1; then
+                if [ -e "$BACKUP_APP" ]; then
+                  rm -rf "$TARGET_APP"
+                  mv "$BACKUP_APP" "$TARGET_APP"
+                  rm -f "$PENDING_MARKER"
+                  open -n "$TARGET_APP"
+                fi
+              else
+                rm -rf "$BACKUP_APP"
+                rm -f "$PENDING_MARKER"
+              fi
+              """
+            : "rm -rf \"$BACKUP_APP\"; rm -f \"$PENDING_MARKER\""
 
         let script = """
         #!/bin/sh
@@ -574,6 +664,7 @@ public final class AppUpdaterService {
         TARGET_APP=\(shellQuoted(targetAppURL.path))
         BACKUP_APP=\(shellQuoted(backupURL.path))
         WORK_ROOT=\(shellQuoted(workRoot.path))
+        PENDING_MARKER=\(shellQuoted(pendingMarker.path))
 
         \(waitSnippet)
 
@@ -582,7 +673,6 @@ public final class AppUpdaterService {
           mv "$TARGET_APP" "$BACKUP_APP"
         fi
         if /usr/bin/ditto "$NEW_APP" "$TARGET_APP"; then
-          rm -rf "$BACKUP_APP"
           rm -rf "$WORK_ROOT"
           \(relaunchSnippet)
         else
@@ -590,6 +680,7 @@ public final class AppUpdaterService {
           if [ -e "$BACKUP_APP" ]; then
             mv "$BACKUP_APP" "$TARGET_APP"
           fi
+          rm -f "$PENDING_MARKER"
           exit 1
         fi
         """
@@ -603,6 +694,17 @@ public final class AppUpdaterService {
         proc.standardOutput = nil
         proc.standardError = nil
         try proc.run()
+    }
+
+    private static func resolveUpdateWorkRoot(from extractedAppURL: URL) -> URL {
+        var cursor = extractedAppURL.deletingLastPathComponent()
+        while cursor.path != "/" {
+            if cursor.lastPathComponent.hasPrefix("aethermail-update-") {
+                return cursor
+            }
+            cursor.deleteLastPathComponent()
+        }
+        return extractedAppURL.deletingLastPathComponent().deletingLastPathComponent()
     }
 
     private static func shellQuoted(_ s: String) -> String {
@@ -624,5 +726,88 @@ public final class AppUpdaterService {
             let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
             return (proc.terminationStatus, out, err)
         }.value
+    }
+}
+
+private final class OffMainThreadDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let expectedBytes: Int64
+    private let onProgress: @Sendable (Double) -> Void
+    private var continuation: CheckedContinuation<(URL, URLResponse), Error>?
+    private var lastReportTime: TimeInterval = 0
+    private var session: URLSession?
+
+    private init(expectedBytes: Int64, onProgress: @escaping @Sendable (Double) -> Void) {
+        self.expectedBytes = expectedBytes
+        self.onProgress = onProgress
+        super.init()
+    }
+
+    static func download(
+        request: URLRequest,
+        session: URLSession,
+        expectedBytes: UInt64?,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> (URL, URLResponse) {
+        // Custom ephemeral/mock protocol configs passed in tests use URLSessionConfiguration from caller session.
+        let fallbackTotal = expectedBytes.map { Int64($0) } ?? -1
+        let delegate = OffMainThreadDownloader(expectedBytes: fallbackTotal, onProgress: onProgress)
+        let cfg = session.configuration
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        queue.qualityOfService = .userInitiated
+        let dlSession = URLSession(configuration: cfg, delegate: delegate, delegateQueue: queue)
+        delegate.session = dlSession
+
+        return try await withCheckedThrowingContinuation { cont in
+            delegate.continuation = cont
+            let task = dlSession.downloadTask(with: request)
+            task.resume()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        let total = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : expectedBytes
+        guard total > 0 else { return }
+        let now = Date().timeIntervalSinceReferenceDate
+        if now - lastReportTime >= 0.08 {
+            lastReportTime = now
+            onProgress(min(1.0, Double(totalBytesWritten) / Double(total)))
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        guard let cont = continuation else { return }
+        continuation = nil
+        let dest = FileManager.default.temporaryDirectory.appendingPathComponent("aethermail-dl-\(UUID().uuidString)")
+        do {
+            try? FileManager.default.removeItem(at: dest)
+            try FileManager.default.moveItem(at: location, to: dest)
+            let resp = downloadTask.response ?? URLResponse(
+                url: downloadTask.originalRequest?.url ?? dest,
+                mimeType: nil,
+                expectedContentLength: -1,
+                textEncodingName: nil
+            )
+            cont.resume(returning: (dest, resp))
+        } catch {
+            cont.resume(throwing: error)
+        }
+        self.session?.finishTasksAndInvalidate()
+        self.session = nil
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error, let cont = continuation {
+            continuation = nil
+            cont.resume(throwing: error)
+            self.session?.finishTasksAndInvalidate()
+            self.session = nil
+        }
     }
 }

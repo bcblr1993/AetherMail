@@ -338,7 +338,7 @@ async fn sync_gmail_inner(
         .labels
         .into_iter()
         .map(|l| Folder {
-            id: format!("{}:{}", account.id, l.id),
+            id: format!("{}::{}", account.id, l.id),
             account_id: account.id.clone(),
             role: map_gmail_role(&l.id),
             remote_id: l.id,

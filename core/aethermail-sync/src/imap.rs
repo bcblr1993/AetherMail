@@ -28,6 +28,7 @@ struct ImapResponse {
 }
 
 const IMAP_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const IMAP_LITERAL_TIMEOUT: Duration = Duration::from_secs(90);
 
 impl ImapSession {
     async fn connect(endpoint: &ServerEndpoint) -> CoreResult<Self> {
@@ -115,7 +116,7 @@ impl ImapSession {
 
             if let Some(lit_len) = parse_literal_len(&trimmed) {
                 let mut lit_buf = vec![0u8; lit_len];
-                tokio::time::timeout(IMAP_IO_TIMEOUT, self.reader.read_exact(&mut lit_buf))
+                tokio::time::timeout(IMAP_LITERAL_TIMEOUT, self.reader.read_exact(&mut lit_buf))
                     .await
                     .map_err(|_| CoreError::Sync("IMAP literal read timed out".into()))?
                     .map_err(|e| CoreError::Sync(format!("IMAP literal read failed: {e}")))?;
@@ -243,25 +244,45 @@ fn parse_list_folders(account_id: &str, untagged: &[String]) -> Vec<Folder> {
         if !line.to_ascii_uppercase().starts_with("* LIST ") {
             continue;
         }
-        let flags = line
-            .find('(')
-            .and_then(|s| line[s..].find(')').map(|e| &line[s + 1..s + e]))
-            .unwrap_or("");
-        let raw_name = if let Some(last_quote) = line.rfind('"') {
-            if let Some(prev_quote) = line[..last_quote].rfind('"') {
-                line[prev_quote + 1..last_quote].to_string()
+        let open_paren = line.find('(');
+        let close_paren = open_paren.and_then(|s| line[s..].find(')').map(|e| s + e));
+        let (flags, after_flags) = match (open_paren, close_paren) {
+            (Some(s), Some(e)) => (&line[s + 1..e], line[e + 1..].trim()),
+            _ => ("", line.trim()),
+        };
+        if flags.to_ascii_lowercase().contains("\\noselect") {
+            continue;
+        }
+
+        // Skip hierarchy delimiter (`"/"`, `"."`, or `NIL`) to reach the mailbox name token.
+        let rest = if after_flags.starts_with('"') {
+            if let Some(end_delim) = after_flags[1..].find('"') {
+                after_flags[end_delim + 2..].trim()
             } else {
                 continue;
             }
+        } else if let Some(after_nil) = after_flags.strip_prefix("NIL").or_else(|| after_flags.strip_prefix("nil")) {
+            after_nil.trim()
         } else {
-            line.split_whitespace().last().unwrap_or("").to_string()
+            let mut parts = after_flags.splitn(2, char::is_whitespace);
+            let _ = parts.next();
+            parts.next().unwrap_or("").trim()
         };
+
+        let raw_name = if rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2 {
+            rest[1..rest.len() - 1]
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\")
+        } else {
+            rest.trim_matches('"').to_string()
+        };
+
         if raw_name.is_empty() {
             continue;
         }
         let decoded_name = decode_imap_mutf7(&raw_name);
         folders.push(Folder {
-            id: format!("{account_id}:{raw_name}"),
+            id: format!("{account_id}::{raw_name}"),
             account_id: account_id.to_string(),
             role: map_imap_role(flags, &decoded_name),
             remote_id: raw_name,
@@ -555,15 +576,58 @@ async fn sync_imap_inner(
     };
 
     let mut fetched_messages = Vec::new();
-    for uid in &uids {
-        let fetch_resp = command_with_throttle_retry(
+    for uid_chunk in uids.chunks(10) {
+        let uid_set = uid_chunk
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let fetch_resp = match command_with_throttle_retry(
             &mut session,
-            &format!("UID FETCH {uid} {fetch_item}"),
+            &format!("UID FETCH {uid_set} {fetch_item}"),
             &options.retry_policy,
         )
-        .await?;
-        for (hdr_line, bytes) in fetch_resp.literals {
-            let parsed_uid = extract_uid_from_fetch_header(&hdr_line).unwrap_or(*uid);
+        .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                if uid_chunk.len() == 1 {
+                    return Err(err);
+                }
+                // Fall back to individual fetches if a batch failed due to one corrupt message.
+                let mut fallback = Vec::new();
+                for single_uid in uid_chunk {
+                    if let Ok(single_resp) = command_with_throttle_retry(
+                        &mut session,
+                        &format!("UID FETCH {single_uid} {fetch_item}"),
+                        &options.retry_policy,
+                    )
+                    .await
+                    {
+                        for (idx, (hdr_line, bytes)) in single_resp.literals.into_iter().enumerate() {
+                            let parsed_uid = extract_uid_from_fetch_header(&hdr_line).unwrap_or(*single_uid);
+                            let is_read = hdr_line.contains("\\Seen");
+                            let is_starred = hdr_line.contains("\\Flagged");
+                            let internal_date = parse_internaldate_from_fetch(&hdr_line);
+                            let _ = idx;
+                            fallback.push(build_fetched_from_raw(
+                                parsed_uid,
+                                "INBOX",
+                                bytes,
+                                is_read,
+                                is_starred,
+                                internal_date,
+                            ));
+                        }
+                    }
+                }
+                fetched_messages.extend(fallback);
+                continue;
+            }
+        };
+        for (idx, (hdr_line, bytes)) in fetch_resp.literals.into_iter().enumerate() {
+            let fallback_uid = uid_chunk.get(idx).copied().unwrap_or(0);
+            let parsed_uid = extract_uid_from_fetch_header(&hdr_line).unwrap_or(fallback_uid);
             let is_read = hdr_line.contains("\\Seen");
             let is_starred = hdr_line.contains("\\Flagged");
             let internal_date = parse_internaldate_from_fetch(&hdr_line);
@@ -575,6 +639,52 @@ async fn sync_imap_inner(
                 is_starred,
                 internal_date,
             ));
+        }
+    }
+
+    // Best-effort quick sync of Sent / Archive / Trash so sent & archived views work immediately.
+    if options.phase != SyncPhase::HeadersFast {
+        let secondary_roles = [FolderRole::Sent, FolderRole::Archive, FolderRole::Trash];
+        for target_role in secondary_roles {
+            if let Some(sec_folder) = folders.iter().find(|f| f.role == target_role) {
+                let escaped_box = sec_folder.remote_id.replace('\\', "\\\\").replace('"', "\\\"");
+                if let Ok(sel) = session.command(&format!("SELECT \"{escaped_box}\"")).await
+                    && sel.tagged_ok
+                    && let Ok(sr) = session.command("UID SEARCH ALL").await
+                {
+                    let mut sec_uids = parse_search_uids(&sr.untagged);
+                    let cap = 10usize;
+                    if sec_uids.len() > cap {
+                        sec_uids = sec_uids[sec_uids.len() - cap..].to_vec();
+                    }
+                    if !sec_uids.is_empty() {
+                        let uid_set = sec_uids.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+                        if let Ok(fr) = command_with_throttle_retry(
+                            &mut session,
+                            &format!("UID FETCH {uid_set} (UID FLAGS INTERNALDATE BODY.PEEK[])"),
+                            &options.retry_policy,
+                        )
+                        .await
+                        {
+                            for (idx, (hdr_line, bytes)) in fr.literals.into_iter().enumerate() {
+                                let fallback_uid = sec_uids.get(idx).copied().unwrap_or(0);
+                                let parsed_uid = extract_uid_from_fetch_header(&hdr_line).unwrap_or(fallback_uid);
+                                let is_read = hdr_line.contains("\\Seen");
+                                let is_starred = hdr_line.contains("\\Flagged");
+                                let internal_date = parse_internaldate_from_fetch(&hdr_line);
+                                fetched_messages.push(build_fetched_from_raw(
+                                    parsed_uid,
+                                    &sec_folder.remote_id,
+                                    bytes,
+                                    is_read,
+                                    is_starred,
+                                    internal_date,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -671,11 +781,14 @@ pub async fn mutate_imap(
                     .command(&format!("UID MOVE {uid_set} \"{folder_id}\""))
                     .await?;
             }
-            MessageMutation::Delete { .. } => {
+            MessageMutation::Delete { permanent: true } => {
                 session
                     .command(&format!("UID STORE {uid_set} +FLAGS.SILENT (\\Deleted)"))
                     .await?;
                 let _ = session.command("EXPUNGE").await?;
+            }
+            MessageMutation::Delete { permanent: false } => {
+                let _ = session.command(&format!("UID MOVE {uid_set} \"Trash\"")).await;
             }
             MessageMutation::AddLabel(_) | MessageMutation::RemoveLabel(_) => {}
         }
@@ -739,14 +852,14 @@ pub async fn watch_imap_idle(
             }
         }
 
-        if let Some(exists_uid) = push_exists {
+        if let Some(exists_seq) = push_exists {
             let _ = session
-                .command(&format!("UID FETCH {exists_uid} (UID FLAGS RFC822)"))
+                .command(&format!("FETCH {exists_seq} (UID FLAGS INTERNALDATE BODY.PEEK[])"))
                 .await;
             let _ = event_tx.send(CoreEvent::MessagesChanged {
                 account_id: account.id.clone(),
                 folder_id: Some(folder.to_string()),
-                message_ids: vec![exists_uid.to_string()],
+                message_ids: vec![exists_seq.to_string()],
             });
             let _ = event_tx.send(CoreEvent::SyncCompleted {
                 account_id: account.id.clone(),

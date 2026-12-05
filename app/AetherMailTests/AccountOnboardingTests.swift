@@ -170,4 +170,60 @@ final class AccountOnboardingTests: XCTestCase {
         store.saveClientId("   ", for: .gmail)
         XCTAssertEqual(store.clientId(for: .gmail), "")
     }
+
+    func testAccountAvatarURLAndOAuthPictureAndFaviconIgnored() async throws {
+        let qqAcc = AccountConfig(
+            id: "acc-qq-avatar",
+            email: "609937647@qq.com",
+            displayName: "QQ",
+            provider: .qq,
+            authKind: .appPassword
+        )
+        XCTAssertEqual(
+            AccountAvatarService.avatarURL(for: qqAcc)?.absoluteString,
+            "https://q1.qlogo.cn/g?b=qq&nk=609937647&s=100"
+        )
+
+        let gmailAcc = AccountConfig(
+            id: "acc-gmail-avatar",
+            email: "alex@gmail.com",
+            displayName: "Gmail",
+            provider: .gmail,
+            authKind: .oauth2Pkce
+        )
+        let customPic = URL(string: "https://lh3.googleusercontent.com/a/custom")!
+        XCTAssertEqual(
+            AccountAvatarService.avatarURL(for: gmailAcc, customAvatarURL: customPic),
+            customPic
+        )
+        let gravatar = try XCTUnwrap(AccountAvatarService.avatarURL(for: gmailAcc))
+        XCTAssertTrue(gravatar.absoluteString.contains("www.gravatar.com/avatar/"))
+        XCTAssertTrue(gravatar.absoluteString.contains("d=404"))
+
+        let googleJSON = Data(#"{"email":"alex@gmail.com","name":"Alex","picture":"https://lh3.googleusercontent.com/a/test-pic"}"#.utf8)
+        let profile = OAuthProfileFetcher.parseUserInfo(data: googleJSON, provider: .gmail)
+        XCTAssertEqual(
+            profile,
+            OAuthUserProfile(email: "alex@gmail.com", displayName: "Alex", pictureURL: "https://lh3.googleusercontent.com/a/test-pic")
+        )
+
+        let server = try await OAuthLoopbackServer()
+        defer { server.cancel() }
+        let waitTask = Task {
+            try await server.waitForCallback(timeoutSeconds: 10)
+        }
+
+        let faviconURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(server.port)/favicon.ico"))
+        let (_, faviconResp) = try await URLSession.shared.data(from: faviconURL)
+        let faviconHttp = try XCTUnwrap(faviconResp as? HTTPURLResponse)
+        XCTAssertEqual(faviconHttp.statusCode, 404)
+
+        let callbackURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(server.port)/callback?code=abc123&state=xyz"))
+        let (_, callbackResp) = try await URLSession.shared.data(from: callbackURL)
+        let callbackHttp = try XCTUnwrap(callbackResp as? HTTPURLResponse)
+        XCTAssertEqual(callbackHttp.statusCode, 200)
+
+        let callbackResult = try await waitTask.value
+        XCTAssertEqual(callbackResult, OAuthCallbackResult(code: "abc123", state: "xyz"))
+    }
 }

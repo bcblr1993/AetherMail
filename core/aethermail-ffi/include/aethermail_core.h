@@ -27,6 +27,10 @@ char* aether_invoke(AetherCoreHandle* handle, const char* request_json);
 /// Returns a heap-allocated JSON string (e.g. "[]") that the caller must free via `aether_free_string()`.
 char* aether_poll_events(AetherCoreHandle* handle, uint32_t max_events);
 
+/// Waits up to `timeout_ms` for at least one queued `CoreEvent` and returns up to `max_events` items as JSON.
+/// Wakes immediately when events arrive or on shutdown. Caller must free via `aether_free_string()`.
+char* aether_wait_events(AetherCoreHandle* handle, uint32_t max_events, uint32_t timeout_ms);
+
 /// Frees a C string previously returned by `aether_create` (`error_out`), `aether_invoke`, or `aether_poll_events`.
 /// Safe to call with NULL.
 void aether_free_string(char* ptr);

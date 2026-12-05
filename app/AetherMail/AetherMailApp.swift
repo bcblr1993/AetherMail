@@ -23,7 +23,7 @@ final class AetherMailAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func ensureMainWindowVisible() {
-        if let existing = NSApp.windows.first(where: { $0.frame.width >= 400 }) {
+        if let existing = NSApp.windows.first(where: { $0.identifier?.rawValue == "main" || $0.title == "AetherMail" }) {
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return

@@ -586,6 +586,13 @@ public final class OAuthClientIdStore: @unchecked Sendable {
 public struct OAuthUserProfile: Equatable, Sendable {
     public let email: String
     public let displayName: String?
+    public let pictureURL: String?
+
+    public init(email: String, displayName: String?, pictureURL: String? = nil) {
+        self.email = email
+        self.displayName = displayName
+        self.pictureURL = pictureURL
+    }
 }
 
 public enum OAuthProfileFetcher {
@@ -628,7 +635,12 @@ public enum OAuthProfileFetcher {
                 return nil
             }
             let name = (json["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return OAuthUserProfile(email: email, displayName: name?.isEmpty == false ? name : nil)
+            let picture = (json["picture"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return OAuthUserProfile(
+                email: email,
+                displayName: name?.isEmpty == false ? name : nil,
+                pictureURL: picture?.isEmpty == false ? picture : nil
+            )
         case .outlook:
             let email = ((json["mail"] as? String) ?? (json["userPrincipalName"] as? String))?
                 .trimmingCharacters(in: .whitespacesAndNewlines)

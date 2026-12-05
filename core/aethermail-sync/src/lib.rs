@@ -116,9 +116,12 @@ impl Default for MailSyncCoordinator {
 
 impl MailSyncCoordinator {
     pub fn new() -> Self {
-        Self {
-            http: reqwest::Client::new(),
-        }
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(20))
+            .timeout(std::time::Duration::from_secs(45))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { http }
     }
 
     /// Generates an OAuth2 PKCE authorization URL, state, and verifier.

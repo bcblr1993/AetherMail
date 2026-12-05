@@ -13,7 +13,7 @@ use aethermail_types::{
     RuleDefinition, StorageStats,
 };
 use chrono::{DateTime, TimeZone, Utc};
-use rusqlite::{Connection, OptionalExtension, Row, params, types::Value};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, types::Value};
 
 use crate::schema::{configure_connection, current_schema_version, map_sqlite_err};
 
@@ -71,14 +71,14 @@ impl StorageManager {
 
     fn with_writer<F, T>(&self, f: F) -> CoreResult<T>
     where
-        F: FnOnce(&Connection) -> CoreResult<T>,
+        F: FnOnce(&mut Connection) -> CoreResult<T>,
     {
-        let guard = self
+        let mut guard = self
             .inner
             .writer
             .lock()
             .map_err(|_| CoreError::Storage("writer mutex poisoned".into()))?;
-        f(&guard)
+        f(&mut guard)
     }
 
     fn with_reader<F, T>(&self, f: F) -> CoreResult<T>
@@ -115,7 +115,7 @@ impl StorageManager {
 
     /// Explicitly runs idempotent schema migrations and returns the resulting schema version.
     pub fn run_migrations(&self) -> CoreResult<u32> {
-        self.with_writer(schema::run_migrations)
+        self.with_writer(|conn| schema::run_migrations(conn))
     }
 
     /// Returns the highest applied SQLite schema version.
@@ -199,7 +199,9 @@ impl StorageManager {
         }
 
         self.with_writer(|conn| {
-            let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
             let mut affected_folders = HashSet::new();
 
             {
@@ -511,7 +513,9 @@ impl StorageManager {
     /// Inserts or updates a structured extraction record for a message.
     pub fn upsert_extraction(&self, extraction: &ExtractionResult) -> CoreResult<()> {
         self.with_writer(|conn| {
-            let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
             upsert_extraction_in_tx(&tx, extraction)?;
             tx.commit().map_err(map_sqlite_err)?;
             Ok(())
@@ -640,7 +644,40 @@ impl MailStorage for StorageManager {
 
     fn delete_account(&self, account_id: &str) -> CoreResult<()> {
         self.with_writer(|conn| {
-            let affected = conn
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
+
+            let mut msg_hashes = Vec::new();
+            {
+                let mut stmt = tx
+                    .prepare_cached("SELECT raw_blake3_hash FROM messages WHERE account_id = ?1")
+                    .map_err(map_sqlite_err)?;
+                let rows = stmt
+                    .query_map([account_id], |r| r.get::<_, String>(0))
+                    .map_err(map_sqlite_err)?;
+                for row in rows {
+                    msg_hashes.push(row.map_err(map_sqlite_err)?);
+                }
+            }
+            let mut att_hashes = Vec::new();
+            {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "SELECT a.blake3_hash FROM attachments a
+                         INNER JOIN messages m ON m.id = a.message_id
+                         WHERE m.account_id = ?1",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let rows = stmt
+                    .query_map([account_id], |r| r.get::<_, String>(0))
+                    .map_err(map_sqlite_err)?;
+                for row in rows {
+                    att_hashes.push(row.map_err(map_sqlite_err)?);
+                }
+            }
+
+            let affected = tx
                 .execute("DELETE FROM accounts WHERE id = ?1", [account_id])
                 .map_err(map_sqlite_err)?;
             if affected == 0 {
@@ -648,8 +685,20 @@ impl MailStorage for StorageManager {
                     "account `{account_id}` not found"
                 )));
             }
+
+            for hash in msg_hashes.into_iter().chain(att_hashes.into_iter()) {
+                tx.execute(
+                    "UPDATE blobs SET ref_count = MAX(0, ref_count - 1) WHERE blake3_hash = ?1",
+                    [hash],
+                )
+                .map_err(map_sqlite_err)?;
+            }
+
+            tx.commit().map_err(map_sqlite_err)?;
             Ok(())
-        })
+        })?;
+        let _ = self.prune_blobs();
+        Ok(())
     }
 
     fn list_folders(&self, account_id: &str) -> CoreResult<Vec<Folder>> {
@@ -682,10 +731,10 @@ impl MailStorage for StorageManager {
                     remote_id = excluded.remote_id,
                     name = excluded.name,
                     role = excluded.role,
-                    unread_count = excluded.unread_count,
-                    total_count = excluded.total_count,
-                    uid_validity = excluded.uid_validity,
-                    sync_cursor = excluded.sync_cursor",
+                    unread_count = CASE WHEN excluded.total_count > 0 THEN excluded.unread_count ELSE folders.unread_count END,
+                    total_count = CASE WHEN excluded.total_count > 0 THEN excluded.total_count ELSE folders.total_count END,
+                    uid_validity = COALESCE(excluded.uid_validity, folders.uid_validity),
+                    sync_cursor = COALESCE(excluded.sync_cursor, folders.sync_cursor)",
                 params![
                     folder.id,
                     folder.account_id,
@@ -813,7 +862,9 @@ impl MailStorage for StorageManager {
         }
 
         self.with_writer(|conn| {
-            let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
             let mut affected_folders = HashSet::new();
             let mut mutated_count: u64 = 0;
 

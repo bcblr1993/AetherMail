@@ -55,6 +55,18 @@ public final class HTMLSanitizer: HTMLSanitizerProtocol {
         "sidekickopen"
     ]
 
+    private static let dangerousTagRegexes: [(block: NSRegularExpression?, selfClosing: NSRegularExpression?)] =
+        ["script", "iframe", "object", "embed"].map { tag in
+            (
+                try? NSRegularExpression(pattern: "(?is)<\(tag)\\b[^>]*>.*?</\(tag)>"),
+                try? NSRegularExpression(pattern: "(?is)<\(tag)\\b[^>]*?/?>")
+            )
+        }
+    private static let eventAttrRegex = try? NSRegularExpression(pattern: #"(?i)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#)
+    private static let dangerousSchemeRegex = try? NSRegularExpression(pattern: #"(?i)(href|src|action)\s*=\s*(?:"\s*(?:javascript|vbscript|data:text/html):[^"]*"|'\s*(?:javascript|vbscript|data:text/html):[^']*'|(?:javascript|vbscript):[^\s>]+)"#)
+    private static let cssExprRegex = try? NSRegularExpression(pattern: #"(?i)expression\s*\([^)]*\)"#)
+    private static let imgTagRegex = try? NSRegularExpression(pattern: #"(?is)<img\b[^>]*>"#)
+
     public init() {}
 
     public func sanitize(_ rawHTML: String, blockRemoteImages: Bool = false) -> SanitizedHTMLResult {
@@ -64,38 +76,33 @@ public final class HTMLSanitizer: HTMLSanitizerProtocol {
         var remoteBlocked = 0
 
         // 1. Strip dangerous element pairs (<script>, <iframe>, <object>, <embed>)
-        for tag in ["script", "iframe", "object", "embed"] {
-            let blockPattern = "(?is)<\(tag)\\b[^>]*>.*?</\(tag)>"
-            let (replaced, count) = replacingMatches(in: output, pattern: blockPattern, with: "")
+        for pair in Self.dangerousTagRegexes {
+            let (replaced, count) = replacingMatches(in: output, regex: pair.block, with: "")
             output = replaced
             strippedScripts += count
 
-            let selfClosingPattern = "(?is)<\(tag)\\b[^>]*?/?>"
-            let (replacedSelf, countSelf) = replacingMatches(in: output, pattern: selfClosingPattern, with: "")
+            let (replacedSelf, countSelf) = replacingMatches(in: output, regex: pair.selfClosing, with: "")
             output = replacedSelf
             strippedScripts += countSelf
         }
 
         // 2. Strip inline event handler attributes (on*=...)
-        let eventPattern = #"(?i)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#
-        let (noEvents, eventCount) = replacingMatches(in: output, pattern: eventPattern, with: "")
+        let (noEvents, eventCount) = replacingMatches(in: output, regex: Self.eventAttrRegex, with: "")
         output = noEvents
         strippedScripts += eventCount
 
         // 3. Neutralize dangerous URI schemes (javascript:, vbscript:, data:text/html)
-        let schemePattern = #"(?i)(href|src|action)\s*=\s*(?:"\s*(?:javascript|vbscript|data:text/html):[^"]*"|'\s*(?:javascript|vbscript|data:text/html):[^']*'|(?:javascript|vbscript):[^\s>]+)"#
-        let (noSchemes, schemeCount) = replacingMatches(in: output, pattern: schemePattern, with: "$1=\"#blocked\"")
+        let (noSchemes, schemeCount) = replacingMatches(in: output, regex: Self.dangerousSchemeRegex, with: "$1=\"#blocked\"")
         output = noSchemes
         strippedScripts += schemeCount
 
         // 4. Strip CSS expression(...) and -moz-binding
-        let cssExprPattern = #"(?i)expression\s*\([^)]*\)"#
-        let (noCssExpr, cssCount) = replacingMatches(in: output, pattern: cssExprPattern, with: "none")
+        let (noCssExpr, cssCount) = replacingMatches(in: output, regex: Self.cssExprRegex, with: "none")
         output = noCssExpr
         strippedScripts += cssCount
 
         // 5. Inspect <img> tags for tracking pixels and remote image blocking
-        if let imgRegex = try? NSRegularExpression(pattern: #"(?is)<img\b[^>]*>"#, options: []) {
+        if let imgRegex = Self.imgTagRegex {
             let nsString = output as NSString
             let matches = imgRegex.matches(in: output, options: [], range: NSRange(location: 0, length: nsString.length))
             var rebuilt = ""
@@ -190,8 +197,8 @@ public final class HTMLSanitizer: HTMLSanitizerProtocol {
         return lower.range(of: #"src\s*=\s*["']?\s*https?://"#, options: .regularExpression) != nil
     }
 
-    private func replacingMatches(in input: String, pattern: String, with replacement: String) -> (String, Int) {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
+    private func replacingMatches(in input: String, regex: NSRegularExpression?, with replacement: String) -> (String, Int) {
+        guard let regex else {
             return (input, 0)
         }
         let range = NSRange(location: 0, length: (input as NSString).length)

@@ -22,15 +22,16 @@ struct SafeHTMLWebView: NSViewRepresentable {
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
         webView.setValue(false, forKey: "drawsBackground")
         return webView
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
-        let withInline = sanitizer.resolveInlineCIDs(in: html, attachments: inlineAttachments)
-        let sanitized = sanitizer.sanitize(withInline, blockRemoteImages: blockRemoteImages)
+        let sanitized = sanitizer.sanitize(html, blockRemoteImages: blockRemoteImages)
+        let resolvedHTML = sanitizer.resolveInlineCIDs(in: sanitized.html, attachments: inlineAttachments)
         let isDark = colorScheme == .dark
-        let wrapped = Self.wrapDocument(sanitized.html, isDark: isDark, blockRemoteImages: blockRemoteImages)
+        let wrapped = Self.wrapDocument(resolvedHTML, isDark: isDark, blockRemoteImages: blockRemoteImages)
         if context.coordinator.lastLoadedHTML != wrapped {
             context.coordinator.lastLoadedHTML = wrapped
             webView.loadHTMLString(wrapped, baseURL: nil)
@@ -81,7 +82,7 @@ struct SafeHTMLWebView: NSViewRepresentable {
         """
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         let sanitizer: HTMLSanitizer
         @Binding var contentHeight: CGFloat
         var lastLoadedHTML: String = ""
@@ -89,6 +90,18 @@ struct SafeHTMLWebView: NSViewRepresentable {
         init(sanitizer: HTMLSanitizer, contentHeight: Binding<CGFloat>) {
             self.sanitizer = sanitizer
             self._contentHeight = contentHeight
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            if case let .openExternally(url) = sanitizer.navigationDisposition(for: navigationAction.request.url) {
+                NSWorkspace.shared.open(url)
+            }
+            return nil
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

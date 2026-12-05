@@ -186,16 +186,20 @@ struct UpdateModalView: View {
         default:
             Button("关闭") { updater.isPresented = false }
                 .buttonStyle(.bordered)
-            Button("立即检查更新") {
+            Button(updater.isOperationActive ? "更新进行中…" : "立即检查更新") {
                 Task { await updater.checkForUpdates(userInitiated: true) }
             }
             .buttonStyle(.borderedProminent)
+            .disabled(updater.isOperationActive)
         }
     }
 }
 
 struct SettingsView: View {
     @Bindable var controller: AppController
+    @State private var accountPendingRename: AccountConfig?
+    @State private var renameDraft = ""
+    @State private var accountPendingDelete: AccountConfig?
 
     var body: some View {
         Form {
@@ -234,10 +238,8 @@ struct SettingsView: View {
                     }
                 } else {
                     ForEach(controller.inboxVM.accounts) { acc in
-                        HStack {
-                            Circle()
-                                .fill(acc.provider.badgeColor)
-                                .frame(width: 9, height: 9)
+                        HStack(spacing: 10) {
+                            AccountAvatarView(account: acc, size: 26, avatarService: controller.avatarService)
                             VStack(alignment: .leading) {
                                 Text(acc.displayName ?? acc.provider.displayName)
                                     .font(.callout.weight(.medium))
@@ -246,10 +248,14 @@ struct SettingsView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
+                            Button("重命名") {
+                                renameDraft = acc.displayName ?? acc.provider.displayName
+                                accountPendingRename = acc
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                             Button("移除", role: .destructive) {
-                                Task {
-                                    await controller.inboxVM.deleteAccount(id: acc.id, keychainStore: controller.keychainStore)
-                                }
+                                accountPendingDelete = acc
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
@@ -267,7 +273,42 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 540, height: 500)
+        .frame(width: 560, height: 520)
+        .alert("重命名邮箱", isPresented: Binding(
+            get: { accountPendingRename != nil },
+            set: { if !$0 { accountPendingRename = nil } }
+        )) {
+            TextField("例如：工作邮箱、常用 Gmail", text: $renameDraft)
+            Button("取消", role: .cancel) { accountPendingRename = nil }
+            Button("保存") {
+                if let target = accountPendingRename {
+                    Task { await controller.inboxVM.renameAccount(id: target.id, newName: renameDraft) }
+                }
+                accountPendingRename = nil
+            }
+        } message: {
+            if let target = accountPendingRename {
+                Text("设置 \(target.email) 在侧边栏的显示名称")
+            }
+        }
+        .alert("确认移除此邮箱账号？", isPresented: Binding(
+            get: { accountPendingDelete != nil },
+            set: { if !$0 { accountPendingDelete = nil } }
+        )) {
+            Button("取消", role: .cancel) { accountPendingDelete = nil }
+            Button("移除", role: .destructive) {
+                if let target = accountPendingDelete {
+                    Task {
+                        await controller.inboxVM.deleteAccount(id: target.id, keychainStore: controller.keychainStore)
+                    }
+                }
+                accountPendingDelete = nil
+            }
+        } message: {
+            if let target = accountPendingDelete {
+                Text("将移除 \(target.email) 及其本地缓存邮件和钥匙串凭据。")
+            }
+        }
     }
 }
 
@@ -327,10 +368,11 @@ private struct UpdaterSettingsSectionView: View {
                 updater.feedURLString = AppUpdaterService.defaultFeedURL
             }
             Spacer()
-            Button("立即检查更新") {
+            Button(updater.isOperationActive ? "更新进行中…" : "立即检查更新") {
                 Task { await updater.checkForUpdates(userInitiated: true) }
             }
             .buttonStyle(.borderedProminent)
+            .disabled(updater.isOperationActive)
         }
     }
 }

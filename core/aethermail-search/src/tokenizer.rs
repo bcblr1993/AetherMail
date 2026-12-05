@@ -71,6 +71,7 @@ impl Tokenizer for JiebaTokenizer {
     type TokenStream<'a> = JiebaTokenStream;
 
     fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
+        let char_offsets: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
         let raw_tokens = self.jieba.tokenize(text, TokenizeMode::Default, true);
         let mut tokens = Vec::with_capacity(raw_tokens.len());
         let mut pos = 0usize;
@@ -79,10 +80,8 @@ impl Tokenizer for JiebaTokenizer {
             if !is_indexable_token(tok.word) {
                 continue;
             }
-            // jieba-rs returns char indices (`start`/`end` in Unicode scalar offsets) or byte offsets?
-            // Let's compute exact UTF-8 byte offsets safely!
-            let byte_from = char_idx_to_byte_idx(text, tok.start);
-            let byte_to = char_idx_to_byte_idx(text, tok.end);
+            let byte_from = char_offsets.get(tok.start).copied().unwrap_or(text.len());
+            let byte_to = char_offsets.get(tok.end).copied().unwrap_or(text.len());
             if byte_from >= byte_to || byte_to > text.len() {
                 continue;
             }
@@ -98,14 +97,4 @@ impl Tokenizer for JiebaTokenizer {
 
         JiebaTokenStream { tokens, index: 0 }
     }
-}
-
-fn char_idx_to_byte_idx(text: &str, char_idx: usize) -> usize {
-    if char_idx == 0 {
-        return 0;
-    }
-    text.char_indices()
-        .nth(char_idx)
-        .map(|(byte_idx, _)| byte_idx)
-        .unwrap_or(text.len())
 }

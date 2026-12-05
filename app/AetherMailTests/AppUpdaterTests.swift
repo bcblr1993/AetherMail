@@ -31,6 +31,21 @@ final class MockHTTPUpdateServer: @unchecked Sendable {
     let port: UInt16
 
     var routes: [String: (status: String, contentType: String, body: Data)] = [:]
+    private let statsLock = NSLock()
+    private var hitCounts: [String: Int] = [:]
+    private var pathDelaysMs: [String: Int] = [:]
+
+    func hitCount(for path: String) -> Int {
+        statsLock.lock()
+        defer { statsLock.unlock() }
+        return hitCounts[path] ?? 0
+    }
+
+    func setDelayMs(_ ms: Int, for path: String) {
+        statsLock.lock()
+        pathDelaysMs[path] = ms
+        statsLock.unlock()
+    }
 
     init() async throws {
         let params = NWParameters.tcp
@@ -75,12 +90,24 @@ final class MockHTTPUpdateServer: @unchecked Sendable {
             let path = firstLine.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
 
             let entry = self.routes[path] ?? ("404 Not Found", "text/plain", Data("not found".utf8))
+            self.statsLock.lock()
+            self.hitCounts[path, default: 0] += 1
+            let delayMs = self.pathDelaysMs[path] ?? 0
+            self.statsLock.unlock()
+
             let headers = "HTTP/1.1 \(entry.status)\r\nContent-Type: \(entry.contentType)\r\nContent-Length: \(entry.body.count)\r\nConnection: close\r\n\r\n"
             var payload = Data(headers.utf8)
             payload.append(entry.body)
-            conn.send(content: payload, completion: .contentProcessed { _ in
-                conn.cancel()
-            })
+            let sendResponse = {
+                conn.send(content: payload, completion: .contentProcessed { _ in
+                    conn.cancel()
+                })
+            }
+            if delayMs > 0 {
+                self.queue.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: sendResponse)
+            } else {
+                sendResponse()
+            }
         }
     }
 }
@@ -288,5 +315,76 @@ final class AppUpdaterTests: XCTestCase {
                 return
             }
         }
+    }
+
+    func testSingleFlightPreventsDuplicateConcurrentDownloads() async throws {
+        let workDir = try makeTempDir()
+        let srcDir = workDir.appendingPathComponent("src", isDirectory: true)
+        let targetDir = workDir.appendingPathComponent("target", isDirectory: true)
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+
+        let targetApp = try makeDummyApp(at: targetDir, versionMarker: "1.2.0")
+        let newApp = try makeDummyApp(at: srcDir, versionMarker: "1.3.0")
+        let zipURL = workDir.appendingPathComponent("AetherMail-1.3.0-arm64.zip")
+        try zipBundle(appURL: newApp, to: zipURL)
+        let zipData = try Data(contentsOf: zipURL)
+        let sha = try AppUpdaterService.sha256Hex(of: zipURL)
+
+        let server = try await MockHTTPUpdateServer()
+        defer { server.stop() }
+
+        let manifest = AppcastManifest(
+            version: "1.3.0",
+            build: 5,
+            releaseDate: "2026-12-06T12:00:00Z",
+            notesMarkdown: "- Single-flight download verified",
+            downloadUrl: "\(server.baseURL)/update.zip",
+            sha256: sha,
+            sizeBytes: UInt64(zipData.count),
+            minMacos: "15.0"
+        )
+        server.routes["/appcast.json"] = ("200 OK", "application/json", try JSONEncoder().encode(manifest))
+        server.routes["/update.zip"] = ("200 OK", "application/zip", zipData)
+        server.setDelayMs(250, for: "/update.zip")
+
+        let suiteName = "com.aethermail.tests.updater.singleflight.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
+
+        let updater = AppUpdaterService(
+            currentVersion: "1.2.0",
+            currentBuild: 3,
+            feedURL: "\(server.baseURL)/appcast.json",
+            requireCodeSign: false,
+            userDefaults: defaults,
+            targetAppURLProvider: { targetApp }
+        )
+
+        await updater.checkForUpdates(userInitiated: false)
+        XCTAssertEqual(updater.state, .available(manifest))
+
+        let firstInstall = Task { @MainActor in
+            await updater.downloadAndInstallUpdate(autoRelaunch: false)
+        }
+        try await Task.sleep(nanoseconds: 40_000_000)
+
+        let duplicateCheck = Task { @MainActor in
+            await updater.checkForUpdates(userInitiated: true)
+        }
+        let duplicateInstall = Task { @MainActor in
+            await updater.downloadAndInstallUpdate(autoRelaunch: false)
+        }
+
+        await firstInstall.value
+        await duplicateCheck.value
+        await duplicateInstall.value
+
+        try await Task.sleep(nanoseconds: 450_000_000)
+
+        XCTAssertEqual(server.hitCount(for: "/appcast.json"), 1)
+        XCTAssertEqual(server.hitCount(for: "/update.zip"), 1)
+        let installedMarker = try String(contentsOf: targetApp.appendingPathComponent("Contents/version.txt"), encoding: .utf8)
+        XCTAssertEqual(installedMarker, "1.3.0")
     }
 }

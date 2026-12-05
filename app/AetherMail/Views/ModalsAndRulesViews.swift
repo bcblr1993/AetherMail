@@ -229,6 +229,7 @@ struct AddAccountModalView: View {
     @Binding var isPresented: Bool
     let coreClient: any CoreClientProtocol
     let keychainStore: any KeychainStoreProtocol
+    let avatarService: AccountAvatarService?
     let existingAccounts: [AccountConfig]
     let onAccountAdded: () async -> Void
     let onLoadDemoData: (() -> Void)?
@@ -285,6 +286,7 @@ struct AddAccountModalView: View {
         isPresented: Binding<Bool>,
         coreClient: any CoreClientProtocol,
         keychainStore: any KeychainStoreProtocol,
+        avatarService: AccountAvatarService? = nil,
         existingAccounts: [AccountConfig] = [],
         onAccountAdded: @escaping () async -> Void,
         onLoadDemoData: (() -> Void)? = nil
@@ -292,6 +294,7 @@ struct AddAccountModalView: View {
         self._isPresented = isPresented
         self.coreClient = coreClient
         self.keychainStore = keychainStore
+        self.avatarService = avatarService
         self.existingAccounts = existingAccounts
         self.onAccountAdded = onAccountAdded
         self.onLoadDemoData = onLoadDemoData
@@ -817,6 +820,12 @@ struct AddAccountModalView: View {
         let useOAuth = (provider == .gmail || provider == .outlook) && authMode != .appPassword
         let authKind: AuthKind = useOAuth ? .oauth2Pkce : .appPassword
 
+        if !resolvedEmail.isEmpty && allConnectedAccounts.contains(where: { $0.email.caseInsensitiveCompare(resolvedEmail) == .orderedSame }) {
+            errorSummary = "该邮箱（\(resolvedEmail)）已经接入过"
+            errorHint = "你可以在左侧边栏右键该邮箱进行「立即同步」或「重命名」。"
+            return
+        }
+
         let cleanImapHost = imapHost.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanSmtpHost = smtpHost.trimmingCharacters(in: .whitespacesAndNewlines)
         let imapEndpoint: ServerEndpoint? = !cleanImapHost.isEmpty
@@ -849,6 +858,11 @@ struct AddAccountModalView: View {
                     NSWorkspace.shared.open(authURL)
                 }
                 let callback = try await server.waitForCallback(timeoutSeconds: 180)
+                if let returnedState = callback.state, returnedState != begin.state {
+                    errorSummary = "OAuth2 授权状态校验失败"
+                    errorHint = "回调的 state 与发起请求不匹配，请重新发起浏览器授权。"
+                    return
+                }
                 let tokenRes = try await coreClient.completeOAuth2Pkce(
                     provider: provider,
                     clientId: cid,
@@ -857,16 +871,25 @@ struct AddAccountModalView: View {
                     redirectUri: server.redirectURI,
                     tokenUrlOverride: nil
                 )
-                if resolvedEmail.isEmpty,
-                   let profile = await OAuthProfileFetcher.fetchUserInfo(accessToken: tokenRes.accessToken, provider: provider) {
-                    resolvedEmail = profile.email
+                if let profile = await OAuthProfileFetcher.fetchUserInfo(accessToken: tokenRes.accessToken, provider: provider) {
+                    if resolvedEmail.isEmpty {
+                        resolvedEmail = profile.email
+                    }
                     if resolvedDisplayName.isEmpty || resolvedDisplayName == brandName {
                         resolvedDisplayName = profile.displayName ?? brandName
+                    }
+                    if let pic = profile.pictureURL {
+                        avatarService?.saveCustomAvatarURL(pic, forAccountId: accountId)
                     }
                 }
                 guard !resolvedEmail.isEmpty else {
                     errorSummary = "未能自动读取邮箱地址"
                     errorHint = "请在上方手动填写你的邮箱地址后再试。"
+                    return
+                }
+                if allConnectedAccounts.contains(where: { $0.email.caseInsensitiveCompare(resolvedEmail) == .orderedSame }) {
+                    errorSummary = "该邮箱（\(resolvedEmail)）已经接入过"
+                    errorHint = "如需重命名，可在左侧边栏右键该邮箱选择「重命名邮箱…」。"
                     return
                 }
                 try keychainStore.saveOAuthTokens(

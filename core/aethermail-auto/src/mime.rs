@@ -502,9 +502,24 @@ fn parse_mime_entity(raw: &[u8], out: &mut MimeBodies) {
 }
 
 fn html_to_snippet_text(html: &str) -> String {
+    static BLOCK_RE: OnceLock<Regex> = OnceLock::new();
     static TAG_RE: OnceLock<Regex> = OnceLock::new();
-    let re = TAG_RE.get_or_init(|| Regex::new(r"(?is)<[^>]+>").expect("tag regex"));
-    re.replace_all(html, " ").into_owned()
+    let without_blocks = BLOCK_RE
+        .get_or_init(|| {
+            Regex::new(r"(?is)<(?:style|script|head|title)[^>]*>.*?</(?:style|script|head|title)>")
+                .expect("block regex")
+        })
+        .replace_all(html, " ");
+    let stripped = TAG_RE
+        .get_or_init(|| Regex::new(r"(?is)<[^>]+>").expect("tag regex"))
+        .replace_all(&without_blocks, " ");
+    stripped
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
 }
 
 fn build_snippet(text_body: Option<&str>, html_body: Option<&str>) -> String {

@@ -61,9 +61,15 @@ private func relativeTimestamp(_ date: Date) -> String {
 struct SidebarPaneView: View {
     let inboxVM: InboxViewModel
     let rulesVM: RulesViewModel
+    let avatarService: AccountAvatarService
     let onOpenAddAccount: () -> Void
     let onSyncAccount: (AccountConfig) -> Void
+    let onRenameAccount: (AccountConfig, String) -> Void
     let onDeleteAccount: (AccountConfig) -> Void
+
+    @State private var accountPendingRename: AccountConfig?
+    @State private var renameDraft = ""
+    @State private var accountPendingDelete: AccountConfig?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -199,6 +205,39 @@ struct SidebarPaneView: View {
             .padding(10)
         }
         .background(.ultraThinMaterial)
+        .alert("重命名邮箱显示名称", isPresented: Binding(
+            get: { accountPendingRename != nil },
+            set: { if !$0 { accountPendingRename = nil } }
+        )) {
+            TextField("例如：工作 Gmail、主力 QQ", text: $renameDraft)
+            Button("取消", role: .cancel) { accountPendingRename = nil }
+            Button("保存") {
+                if let target = accountPendingRename {
+                    onRenameAccount(target, renameDraft)
+                }
+                accountPendingRename = nil
+            }
+        } message: {
+            if let target = accountPendingRename {
+                Text("为 \(target.email) 设置更易辨识的名称")
+            }
+        }
+        .alert("确认移除此邮箱账号？", isPresented: Binding(
+            get: { accountPendingDelete != nil },
+            set: { if !$0 { accountPendingDelete = nil } }
+        )) {
+            Button("取消", role: .cancel) { accountPendingDelete = nil }
+            Button("移除", role: .destructive) {
+                if let target = accountPendingDelete {
+                    onDeleteAccount(target)
+                }
+                accountPendingDelete = nil
+            }
+        } message: {
+            if let target = accountPendingDelete {
+                Text("将从本地移除 \(target.email) 及其本地缓存邮件和钥匙串凭据（不会删除云端服务器上的邮件）。")
+            }
+        }
     }
 
     @ViewBuilder
@@ -275,13 +314,18 @@ struct SidebarPaneView: View {
             Task { await inboxVM.selectView(view) }
         } label: {
             HStack(spacing: 8) {
-                Circle()
-                    .fill(account.provider.badgeColor)
-                    .frame(width: 9, height: 9)
-                Text(account.displayName ?? account.provider.displayName)
-                    .font(.callout)
-                    .lineLimit(1)
-                    .foregroundStyle(isActive ? Color.accentColor : .primary)
+                AccountAvatarView(account: account, size: 22, avatarService: avatarService)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(account.displayName ?? account.provider.displayName)
+                        .font(.callout)
+                        .lineLimit(1)
+                        .foregroundStyle(isActive ? Color.accentColor : .primary)
+                    Text(account.email)
+                        .font(.caption2)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 Text(account.provider.protocolTag)
                     .font(.caption2.monospaced())
@@ -297,8 +341,12 @@ struct SidebarPaneView: View {
         .buttonStyle(.plain)
         .contextMenu {
             Button("立即同步此账号") { onSyncAccount(account) }
+            Button("重命名邮箱…") {
+                renameDraft = account.displayName ?? account.provider.displayName
+                accountPendingRename = account
+            }
             Divider()
-            Button("移除此账号", role: .destructive) { onDeleteAccount(account) }
+            Button("移除此账号…", role: .destructive) { accountPendingDelete = account }
         }
     }
 }
@@ -639,8 +687,9 @@ struct ReadingPaneView: View {
 
                         bodyContainer(detail: detail)
 
-                        if !detail.attachments.isEmpty {
-                            attachmentsBlock(detail.attachments)
+                        let downloadableAttachments = detail.attachments.filter { !($0.isInline && $0.contentId != nil) }
+                        if !downloadableAttachments.isEmpty {
+                            attachmentsBlock(downloadableAttachments)
                         }
                     }
                     .padding(20)
@@ -695,75 +744,89 @@ struct ReadingPaneView: View {
         let sanitized = sanitizer.sanitize(rawHTML, blockRemoteImages: blockRemoteImages)
         let strippedTotal = max(Int(detail.summary.trackingPixelsStripped), sanitized.trackingPixelsStripped)
 
-        return HStack(spacing: 8) {
-            Button { onReply(detail) } label: {
-                Label("回复", systemImage: "arrowshape.turn.up.left")
+        return HStack(spacing: 6) {
+            HStack(spacing: 7) {
+                Button { onReply(detail) } label: {
+                    Label("回复", systemImage: "arrowshape.turn.up.left")
+                }
+                .buttonStyle(.borderless)
+                .help("回复")
+
+                Button { onReplyAll(detail) } label: {
+                    Label("全回", systemImage: "arrowshape.turn.up.left.2")
+                }
+                .buttonStyle(.borderless)
+                .help("全部回复")
+
+                Button { onForward(detail) } label: {
+                    Label("转发", systemImage: "arrowshape.turn.up.right")
+                }
+                .buttonStyle(.borderless)
+                .help("转发")
+
+                Button {
+                    Task { await inboxVM.toggleReadSelected() }
+                } label: {
+                    Label(detail.summary.isRead ? "未读" : "已读", systemImage: detail.summary.isRead ? "envelope.badge" : "envelope.open")
+                }
+                .buttonStyle(.borderless)
+                .help(detail.summary.isRead ? "标为未读" : "标为已读")
+
+                Button {
+                    Task { await inboxVM.archiveSelected() }
+                } label: {
+                    Label("归档", systemImage: "archivebox")
+                }
+                .buttonStyle(.borderless)
+                .help("归档（快捷键 E）")
+
+                Button {
+                    Task { await inboxVM.moveSelectedToTrash() }
+                } label: {
+                    Label("删除", systemImage: "trash")
+                }
+                .buttonStyle(.borderless)
+                .help("移入废纸篓")
+
+                Button {
+                    Task { await inboxVM.toggleStarSelected() }
+                } label: {
+                    Label(
+                        detail.summary.isStarred ? "已星标" : "星标",
+                        systemImage: detail.summary.isStarred ? "star.fill" : "star"
+                    )
+                    .foregroundStyle(detail.summary.isStarred ? .orange : .primary)
+                }
+                .buttonStyle(.borderless)
+                .help("星标重要")
             }
-            .buttonStyle(.borderless)
+            .lineLimit(1)
+            .fixedSize()
+            .font(.subheadline)
 
-            Button { onReplyAll(detail) } label: {
-                Label("全部回复", systemImage: "arrowshape.turn.up.left.2")
-            }
-            .buttonStyle(.borderless)
+            Spacer(minLength: 4)
 
-            Button { onForward(detail) } label: {
-                Label("转发", systemImage: "arrowshape.turn.up.right")
-            }
-            .buttonStyle(.borderless)
-
-            Button {
-                Task { await inboxVM.toggleReadSelected() }
-            } label: {
-                Label(detail.summary.isRead ? "标未读" : "标已读", systemImage: detail.summary.isRead ? "envelope.badge" : "envelope.open")
-            }
-            .buttonStyle(.borderless)
-
-            Button {
-                Task { await inboxVM.archiveSelected() }
-            } label: {
-                Label("归档", systemImage: "archivebox")
-            }
-            .buttonStyle(.borderless)
-            .help("快捷键 E")
-
-            Button {
-                Task { await inboxVM.moveSelectedToTrash() }
-            } label: {
-                Label("删除", systemImage: "trash")
-            }
-            .buttonStyle(.borderless)
-
-            Button {
-                Task { await inboxVM.toggleStarSelected() }
-            } label: {
-                Label(
-                    detail.summary.isStarred ? "已星标" : "星标",
-                    systemImage: detail.summary.isStarred ? "star.fill" : "star"
-                )
-                .foregroundStyle(detail.summary.isStarred ? .orange : .primary)
-            }
-            .buttonStyle(.borderless)
-
-            Spacer()
-
-            Toggle("拦截远程图片", isOn: $blockRemoteImages)
+            Toggle("屏蔽外图", isOn: $blockRemoteImages)
                 .toggleStyle(.checkbox)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .fixedSize()
 
-            HStack(spacing: 5) {
+            HStack(spacing: 3) {
                 Image(systemName: "checkmark.shield.fill")
                     .foregroundStyle(.green)
-                Text("已拦截 \(strippedTotal) 个追踪像素")
-                    .font(.caption)
+                Text("已拦截 \(strippedTotal)")
+                    .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
             .background(Color.secondary.opacity(0.10), in: Capsule())
+            .fixedSize()
+            .help("已自动拦截 \(strippedTotal) 个隐私追踪像素")
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
         .background(Color(nsColor: .controlBackgroundColor))
     }
 

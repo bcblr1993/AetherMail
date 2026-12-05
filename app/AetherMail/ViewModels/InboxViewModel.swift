@@ -22,9 +22,14 @@ public final class InboxViewModel {
 
     private let coreClient: any CoreClientProtocol
     private var detailLoadTask: Task<Void, Never>?
+    private var reloadDebounceTask: Task<Void, Never>?
 
     public init(coreClient: any CoreClientProtocol) {
         self.coreClient = coreClient
+    }
+
+    public var unreadTotalCount: Int {
+        messages.filter { !$0.isRead && !isExcludedFromUnified($0) }.count
     }
 
     private func folderRole(for message: MessageSummary) -> FolderRole? {
@@ -94,32 +99,53 @@ public final class InboxViewModel {
     public var inTransitLogisticsCount: Int { messages.filter { $0.category == .logistics && !isExcludedFromUnified($0) }.count }
 
     public var totalBillsFormatted: String {
-        var totalCents: Int64 = 0
+        var totalsByCurrency: [String: Int64] = [:]
         for ext in extractionsByMessageId.values {
             if case let .bill(bill) = ext.data {
-                if let minor = bill.amountMinorUnits {
-                    totalCents += minor
-                } else if let decimal = Double(bill.amount) {
-                    totalCents += Int64((decimal * 100.0).rounded())
+                let currency = bill.currency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                let key = currency.isEmpty ? "CNY" : currency
+                let minor: Int64
+                if let m = bill.amountMinorUnits {
+                    minor = m
+                } else if let dec = Double(bill.amount) {
+                    minor = Int64((dec * 100.0).rounded())
+                } else {
+                    minor = 0
+                }
+                if minor > 0 {
+                    totalsByCurrency[key, default: 0] += minor
                 }
             }
         }
-        if totalCents == 0 {
+        guard !totalsByCurrency.isEmpty else {
             return "¥0"
         }
-        let yuan = Double(totalCents) / 100.0
+        let preferredKey = totalsByCurrency["CNY"] != nil ? "CNY" : (totalsByCurrency.keys.sorted().first ?? "CNY")
+        let cents = totalsByCurrency[preferredKey] ?? 0
+        let symbol: String
+        switch preferredKey {
+        case "USD": symbol = "$"
+        case "EUR": symbol = "€"
+        case "GBP": symbol = "£"
+        case "JPY": symbol = "¥"
+        case "HKD": symbol = "HK$"
+        default: symbol = preferredKey == "CNY" ? "¥" : "\(preferredKey) "
+        }
+        let amount = Double(cents) / 100.0
         let formatter = NumberFormatter()
         formatter.numberStyle = .decimal
-        let fractionDigits = (totalCents % 100 == 0) ? 0 : 2
+        let fractionDigits = (cents % 100 == 0) ? 0 : 2
         formatter.minimumFractionDigits = fractionDigits
         formatter.maximumFractionDigits = fractionDigits
-        return "¥" + (formatter.string(from: NSNumber(value: yuan)) ?? String(format: "%.2f", yuan))
+        return symbol + (formatter.string(from: NSNumber(value: amount)) ?? String(format: "%.2f", amount))
     }
 
-    public func loadInitial() async {
+    public func loadInitial(preservingError: Bool = false) async {
         isLoading = true
         defer { isLoading = false }
-        errorMessage = nil
+        if !preservingError {
+            errorMessage = nil
+        }
 
         do {
             async let accountsTask = coreClient.listAccounts()
@@ -320,7 +346,9 @@ public final class InboxViewModel {
             try await coreClient.mutateMessages(messageIds: [id], mutation: .markRead(newState))
             toastMessage = newState ? "已标为已读" : "已标为未读"
         } catch {
-            messages[idx].isRead = !newState
+            if let revertIdx = messages.firstIndex(where: { $0.id == id }) {
+                messages[revertIdx].isRead = !newState
+            }
             errorMessage = error.localizedDescription
         }
     }
@@ -340,8 +368,29 @@ public final class InboxViewModel {
             try await coreClient.toggleStar(messageId: id, starred: newState)
             toastMessage = newState ? "已加入星标重要" : "已取消星标"
         } catch {
-            messages[idx].isStarred = !newState
+            if let revertIdx = messages.firstIndex(where: { $0.id == id }) {
+                messages[revertIdx].isStarred = !newState
+            }
             errorMessage = error.localizedDescription
+        }
+    }
+
+    public func renameAccount(id: String, newName: String) async {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              var target = accounts.first(where: { $0.id == id }) else {
+            return
+        }
+        target.displayName = trimmed
+        target.updatedAt = Date()
+        do {
+            let saved = try await coreClient.upsertAccount(target)
+            if let idx = accounts.firstIndex(where: { $0.id == id }) {
+                accounts[idx] = saved
+            }
+            toastMessage = "已重命名为「\(trimmed)」"
+        } catch {
+            errorMessage = "重命名失败：\(error.localizedDescription)"
         }
     }
 
@@ -365,6 +414,7 @@ public final class InboxViewModel {
         defer { isSyncing = false }
 
         var syncedCount = 0
+        var lastError: String?
         for acc in accounts where acc.syncEnabled {
             let creds: CredentialPayload?
             if acc.authKind == .oauth2Pkce, let tokens = try? keychainStore.loadOAuthTokens(accountId: acc.id) {
@@ -379,15 +429,23 @@ public final class InboxViewModel {
             } else {
                 creds = nil
             }
-            guard let creds else { continue }
+            guard let creds else {
+                lastError = "账号 \(acc.email) 缺少钥匙串凭据，请重新接入"
+                continue
+            }
             do {
                 try await coreClient.syncAccount(accountId: acc.id, credentials: creds, fullSync: fullSync)
                 syncedCount += 1
             } catch {
-                errorMessage = "\(acc.email) 同步失败：\(error.localizedDescription)"
+                lastError = "\(acc.email) 同步失败：\(error.localizedDescription)"
             }
         }
-        await loadInitial()
+        await loadInitial(preservingError: lastError != nil)
+        if let lastError {
+            errorMessage = lastError
+        } else {
+            errorMessage = nil
+        }
         if syncedCount > 0 {
             toastMessage = "已完成 \(syncedCount) 个邮箱同步"
         }
@@ -424,7 +482,12 @@ public final class InboxViewModel {
             }
 
         case .syncCompleted:
-            await loadInitial()
+            reloadDebounceTask?.cancel()
+            reloadDebounceTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                guard let self, !Task.isCancelled else { return }
+                await self.loadInitial(preservingError: true)
+            }
 
         case let .syncFailed(_, error, authExpired):
             errorMessage = authExpired ? "账号授权已过期，请重新登录：\(error)" : error

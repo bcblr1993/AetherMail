@@ -29,7 +29,7 @@ use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Te
 use crate::tokenizer::JiebaTokenizer;
 
 const JIEBA_TOKENIZER_NAME: &str = "jieba";
-const WRITER_HEAP_BYTES: usize = 64_000_000;
+const WRITER_HEAP_BYTES: usize = 20_000_000;
 
 #[derive(Debug, Clone, Copy)]
 struct SchemaFields {
@@ -91,7 +91,7 @@ impl MailSearchIndex {
             .map_err(map_tantivy_err)?;
 
         let writer = index
-            .writer(WRITER_HEAP_BYTES)
+            .writer_with_num_threads(1, WRITER_HEAP_BYTES)
             .map_err(map_tantivy_err)?;
 
         Ok(Self {

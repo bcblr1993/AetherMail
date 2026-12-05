@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 use aethermail_auto::MailAutoProcessor;
 use aethermail_search::MailSearchIndex;
@@ -26,7 +27,8 @@ pub(crate) struct CoreRuntime {
     auto: MailAutoProcessor,
     sync: MailSyncCoordinator,
     tokio_rt: tokio::runtime::Runtime,
-    events: Mutex<VecDeque<CoreEvent>>,
+    events: Mutex<(VecDeque<CoreEvent>, bool)>,
+    events_cv: Condvar,
 }
 
 impl CoreRuntime {
@@ -58,16 +60,28 @@ impl CoreRuntime {
             auto: MailAutoProcessor::new(),
             sync: MailSyncCoordinator::new(),
             tokio_rt,
-            events: Mutex::new(VecDeque::new()),
+            events: Mutex::new((VecDeque::new(), false)),
+            events_cv: Condvar::new(),
         })
+    }
+
+    pub(crate) fn shutdown(&self) {
+        if let Ok(mut guard) = self.events.lock() {
+            guard.1 = true;
+            self.events_cv.notify_all();
+        }
     }
 
     pub(crate) fn push_event(&self, event: CoreEvent) {
         if let Ok(mut guard) = self.events.lock() {
-            if guard.len() >= MAX_EVENT_QUEUE {
-                guard.pop_front();
+            let was_empty = guard.0.is_empty();
+            if guard.0.len() >= MAX_EVENT_QUEUE {
+                guard.0.pop_front();
             }
-            guard.push_back(event);
+            guard.0.push_back(event);
+            if was_empty {
+                self.events_cv.notify_all();
+            }
         }
     }
 
@@ -79,8 +93,31 @@ impl CoreRuntime {
         let Ok(mut guard) = self.events.lock() else {
             return Vec::new();
         };
-        let count = guard.len().min(limit);
-        guard.drain(..count).collect()
+        let count = guard.0.len().min(limit);
+        guard.0.drain(..count).collect()
+    }
+
+    pub(crate) fn wait_events(&self, max_events: u32, timeout_ms: u32) -> Vec<CoreEvent> {
+        let limit = max_events as usize;
+        if limit == 0 {
+            return Vec::new();
+        }
+        let Ok(mut guard) = self.events.lock() else {
+            return Vec::new();
+        };
+        if guard.0.is_empty() && !guard.1 && timeout_ms > 0 {
+            let timeout = Duration::from_millis(timeout_ms as u64);
+            let (next_guard, _) = match self
+                .events_cv
+                .wait_timeout_while(guard, timeout, |(q, down)| q.is_empty() && !*down)
+            {
+                Ok(pair) => pair,
+                Err(_) => return Vec::new(),
+            };
+            guard = next_guard;
+        }
+        let count = guard.0.len().min(limit);
+        guard.0.drain(..count).collect()
     }
 
     pub(crate) fn invoke(&self, request: RpcRequest) -> RpcResponse<serde_json::Value> {
@@ -482,7 +519,7 @@ impl CoreRuntime {
             cursor,
             phase,
             batch_limit: if full_sync || matches!(phase, SyncPhase::BodiesBackfill) {
-                Some(30)
+                Some(25)
             } else {
                 None
             },
@@ -503,7 +540,14 @@ impl CoreRuntime {
         ));
         drop(tx);
         while let Ok(ev) = rx.try_recv() {
-            self.push_event(ev);
+            if !matches!(
+                ev,
+                CoreEvent::SyncStarted { .. }
+                    | CoreEvent::MessagesChanged { .. }
+                    | CoreEvent::SyncCompleted { .. }
+            ) {
+                self.push_event(ev);
+            }
         }
 
         let batch = match sync_res {

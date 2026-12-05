@@ -9,10 +9,18 @@ use regex::Regex;
 use uuid::Uuid;
 
 fn strip_html_tags(html: &str) -> String {
+    static BLOCK_RE: OnceLock<Regex> = OnceLock::new();
     static RE: OnceLock<Regex> = OnceLock::new();
+    let without_blocks = BLOCK_RE
+        .get_or_init(|| {
+            Regex::new(r"(?is)<(?:style|script|head)[^>]*>.*?</(?:style|script|head)>")
+                .expect("block regex")
+        })
+        .replace_all(html, " ");
     RE.get_or_init(|| Regex::new(r"(?is)<[^>]+>").expect("tag regex"))
-        .replace_all(html, " ")
-        .into_owned()
+        .replace_all(&without_blocks, " ")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
 }
 
 fn combined_text(message: &MessageDetail) -> String {

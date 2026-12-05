@@ -51,6 +51,7 @@ REQUIRED_SYMBOLS=(
   "_aether_destroy"
   "_aether_invoke"
   "_aether_poll_events"
+  "_aether_wait_events"
   "_aether_free_string"
 )
 
