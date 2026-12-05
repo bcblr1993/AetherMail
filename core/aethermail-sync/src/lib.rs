@@ -8,9 +8,9 @@ pub mod smtp;
 pub mod tls;
 
 use aethermail_types::{
-    AccountConfig, ComposeMessage, CoreEvent, CoreResult, CredentialPayload, EmailAddress, Folder,
-    MessageMutation, OAuth2BeginResult, OAuth2TokenResult, ProviderKind, SyncOutcome, SyncPhase,
-    SyncProvider,
+    AccountConfig, AuthKind, ComposeMessage, CoreEvent, CoreResult, CredentialPayload,
+    EmailAddress, Folder, MessageMutation, OAuth2BeginResult, OAuth2TokenResult, ProviderKind,
+    SyncOutcome, SyncPhase, SyncProvider,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -179,6 +179,11 @@ impl MailSyncCoordinator {
         options: &SyncOptions,
         event_tx: Option<&mpsc::UnboundedSender<CoreEvent>>,
     ) -> CoreResult<SyncBatchOutcome> {
+        if account.auth_kind != AuthKind::OAuth2Pkce
+            || matches!(credentials, CredentialPayload::Password { .. })
+        {
+            return imap::sync_imap(account, credentials, options, event_tx).await;
+        }
         match account.provider {
             ProviderKind::Gmail => {
                 gmail::sync_gmail(&self.http, account, credentials, options, event_tx).await
@@ -204,6 +209,12 @@ impl MailSyncCoordinator {
         remote_ids: &[String],
         mutation: &MessageMutation,
     ) -> CoreResult<()> {
+        if account.auth_kind != AuthKind::OAuth2Pkce
+            || matches!(credentials, CredentialPayload::Password { .. })
+        {
+            return imap::mutate_imap(account, credentials, folder_remote_id, remote_ids, mutation)
+                .await;
+        }
         match account.provider {
             ProviderKind::Gmail => {
                 gmail::mutate_gmail(&self.http, account, credentials, remote_ids, mutation).await
@@ -230,6 +241,11 @@ impl MailSyncCoordinator {
         message: &ComposeMessage,
         policy: &RetryPolicy,
     ) -> CoreResult<Option<String>> {
+        if account.auth_kind != AuthKind::OAuth2Pkce
+            || matches!(credentials, CredentialPayload::Password { .. })
+        {
+            return smtp::send_smtp_with_retry(account, credentials, message, policy).await;
+        }
         match account.provider {
             ProviderKind::Gmail => {
                 gmail::send_gmail(&self.http, account, credentials, message, policy).await

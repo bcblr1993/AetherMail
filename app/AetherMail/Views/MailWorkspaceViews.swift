@@ -62,6 +62,8 @@ struct SidebarPaneView: View {
     let inboxVM: InboxViewModel
     let rulesVM: RulesViewModel
     let onOpenAddAccount: () -> Void
+    let onSyncAccount: (AccountConfig) -> Void
+    let onDeleteAccount: (AccountConfig) -> Void
 
     var body: some View {
         VStack(spacing: 0) {
@@ -82,6 +84,27 @@ struct SidebarPaneView: View {
                             icon: "star.fill",
                             iconColor: .orange,
                             badge: "\(inboxVM.starredCount)"
+                        )
+                        sidebarRow(
+                            view: .sent,
+                            title: "已发送",
+                            icon: "paperplane.fill",
+                            iconColor: .blue,
+                            badge: "\(inboxVM.sentCount)"
+                        )
+                        sidebarRow(
+                            view: .archive,
+                            title: "已归档",
+                            icon: "archivebox.fill",
+                            iconColor: .secondary,
+                            badge: "\(inboxVM.archiveCount)"
+                        )
+                        sidebarRow(
+                            view: .trash,
+                            title: "废纸篓",
+                            icon: "trash.fill",
+                            iconColor: .red,
+                            badge: "\(inboxVM.trashCount)"
                         )
                     }
 
@@ -272,6 +295,11 @@ struct SidebarPaneView: View {
             )
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            Button("立即同步此账号") { onSyncAccount(account) }
+            Divider()
+            Button("移除此账号", role: .destructive) { onDeleteAccount(account) }
+        }
     }
 }
 
@@ -279,12 +307,13 @@ private struct StorageHealthCardView: View {
     let stats: StorageStats?
 
     var body: some View {
-        let physicalGB = Double(stats?.physicalBlobBytes ?? 0) / 1_000_000_000.0
-        let logicalGB = max(0.001, Double(stats?.logicalBlobBytes ?? 0) / 1_000_000_000.0)
-        let ratio = stats == nil ? 0.72 : min(1.0, max(0.15, physicalGB / logicalGB))
+        let physical = Double(stats?.physicalBlobBytes ?? 0)
+        let logical = max(1.0, Double(stats?.logicalBlobBytes ?? 0))
+        let ratio = stats == nil ? 0.72 : min(1.0, max(0.15, physical / logical))
         let formattedSize = stats == nil
             ? "本地就绪"
-            : String(format: "%.1f GB", physicalGB)
+            : ByteCountFormatter.string(fromByteCount: Int64(stats?.physicalBlobBytes ?? 0), countStyle: .file)
+        let indexLabel = stats.map { "\($0.messageCount) 封本地索引" } ?? "Tantivy 索引就绪"
 
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -307,9 +336,10 @@ private struct StorageHealthCardView: View {
             .frame(height: 5)
 
             HStack {
-                Text("Tantivy 索引就绪")
+                Text(indexLabel)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 Spacer()
                 HStack(spacing: 4) {
                     Circle().fill(.green).frame(width: 6, height: 6)
@@ -339,6 +369,12 @@ struct MailListPaneView: View {
             return ("统一收件箱", "跨账号实时聚合")
         case .starred:
             return ("星标重要", "跨账号标记的重要会话")
+        case .sent:
+            return ("已发送", "所有通过本地发出的邮件记录")
+        case .archive:
+            return ("已归档", "从收件箱整理归档的邮件")
+        case .trash:
+            return ("废纸篓", "已移除的邮件（再次删除将彻底清理）")
         case .otp:
             return ("验证码助手", "自动提取登录/安全验证码，支持一键复制")
         case .bill:
@@ -423,6 +459,24 @@ struct MailListPaneView: View {
                             .onTapGesture {
                                 Task { await inboxVM.selectMessage(id: msg.id) }
                             }
+                        }
+
+                        if inboxVM.nextCursor != nil {
+                            Button {
+                                Task { await inboxVM.loadMoreMessages() }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    if inboxVM.isLoadingMore {
+                                        ProgressView().controlSize(.small)
+                                    }
+                                    Text(inboxVM.isLoadingMore ? "正在加载更多…" : "加载更多历史邮件")
+                                        .font(.caption)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                            }
+                            .buttonStyle(.bordered)
+                            .padding(.top, 4)
                         }
                     }
                     .padding(8)
@@ -553,14 +607,18 @@ private struct MailRowView: View {
 struct ReadingPaneView: View {
     let inboxVM: InboxViewModel
     let coreClient: any CoreClientProtocol
+    let keychainStore: any KeychainStoreProtocol
     let sanitizer: HTMLSanitizer
     let onReply: (MessageDetail) -> Void
+    let onReplyAll: (MessageDetail) -> Void
     let onForward: (MessageDetail) -> Void
     let onOpenAddAccount: () -> Void
     let onLoadDemoData: () -> Void
 
     @State private var blockRemoteImages = false
     @State private var quickReplyText = ""
+    @State private var webContentHeight: CGFloat = 320
+    @State private var inlineAttachments: [InlineAttachmentPayload] = []
 
     var body: some View {
         VStack(spacing: 0) {
@@ -586,6 +644,10 @@ struct ReadingPaneView: View {
                         }
                     }
                     .padding(20)
+                }
+                .task(id: detail.summary.id) {
+                    webContentHeight = 320
+                    await loadInlineAttachments(for: detail)
                 }
 
                 Divider()
@@ -639,8 +701,20 @@ struct ReadingPaneView: View {
             }
             .buttonStyle(.borderless)
 
+            Button { onReplyAll(detail) } label: {
+                Label("全部回复", systemImage: "arrowshape.turn.up.left.2")
+            }
+            .buttonStyle(.borderless)
+
             Button { onForward(detail) } label: {
                 Label("转发", systemImage: "arrowshape.turn.up.right")
+            }
+            .buttonStyle(.borderless)
+
+            Button {
+                Task { await inboxVM.toggleReadSelected() }
+            } label: {
+                Label(detail.summary.isRead ? "标未读" : "标已读", systemImage: detail.summary.isRead ? "envelope.badge" : "envelope.open")
             }
             .buttonStyle(.borderless)
 
@@ -651,6 +725,13 @@ struct ReadingPaneView: View {
             }
             .buttonStyle(.borderless)
             .help("快捷键 E")
+
+            Button {
+                Task { await inboxVM.moveSelectedToTrash() }
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+            .buttonStyle(.borderless)
 
             Button {
                 Task { await inboxVM.toggleStarSelected() }
@@ -733,11 +814,17 @@ struct ReadingPaneView: View {
     @ViewBuilder
     private func bodyContainer(detail: MessageDetail) -> some View {
         if let html = detail.sanitizedHtmlBody ?? detail.htmlBody, !html.isEmpty {
-            SafeHTMLWebView(html: html, blockRemoteImages: blockRemoteImages, sanitizer: sanitizer)
-                .frame(minHeight: 280)
-                .padding(14)
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.08)))
+            SafeHTMLWebView(
+                html: html,
+                blockRemoteImages: blockRemoteImages,
+                sanitizer: sanitizer,
+                inlineAttachments: inlineAttachments,
+                contentHeight: $webContentHeight
+            )
+            .frame(height: webContentHeight)
+            .padding(14)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.08)))
         } else {
             Text(detail.textBody ?? detail.summary.snippet)
                 .font(.body)
@@ -749,39 +836,78 @@ struct ReadingPaneView: View {
         }
     }
 
+    private func loadInlineAttachments(for detail: MessageDetail) async {
+        let inlineMetas = detail.attachments.filter { $0.contentId != nil }
+        guard !inlineMetas.isEmpty else {
+            inlineAttachments = []
+            return
+        }
+        var loaded: [InlineAttachmentPayload] = []
+        for meta in inlineMetas {
+            guard let cid = meta.contentId else { continue }
+            if let payload = try? await coreClient.getAttachmentBytes(attachmentId: meta.id) {
+                loaded.append(InlineAttachmentPayload(
+                    contentId: cid,
+                    contentType: payload.contentType,
+                    dataBase64: payload.dataBase64
+                ))
+            }
+        }
+        inlineAttachments = loaded
+    }
+
     private func attachmentsBlock(_ attachments: [AttachmentMeta]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("附件（点击调用 macOS QuickLook 预览）")
+            Text("附件（点击 QuickLook 预览，或点击保存按钮导出）")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(attachments) { att in
-                        Button {
-                            Task {
-                                if let payload = try? await coreClient.getAttachmentBytes(attachmentId: att.id),
-                                   let data = Data(base64Encoded: payload.dataBase64) {
-                                    AttachmentQuickLookController.shared.preview(filename: att.filename, data: data)
-                                } else {
-                                    inboxVM.toastMessage = "QuickLook 预览：\(att.filename)"
+                        HStack(spacing: 6) {
+                            Button {
+                                Task {
+                                    if let payload = try? await coreClient.getAttachmentBytes(attachmentId: att.id),
+                                       let data = Data(base64Encoded: payload.dataBase64) {
+                                        AttachmentQuickLookController.shared.preview(filename: att.filename, data: data)
+                                    } else {
+                                        inboxVM.toastMessage = "无法读取附件：\(att.filename)"
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "doc.fill")
+                                        .foregroundStyle(Color.accentColor)
+                                    Text(att.filename)
+                                        .font(.caption.weight(.medium))
+                                    Text(ByteCountFormatter.string(fromByteCount: Int64(att.sizeBytes), countStyle: .file))
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
                                 }
                             }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "doc.fill")
-                                    .foregroundStyle(Color.accentColor)
-                                Text(att.filename)
-                                    .font(.caption.weight(.medium))
-                                Text(ByteCountFormatter.string(fromByteCount: Int64(att.sizeBytes), countStyle: .file))
-                                    .font(.caption2.monospaced())
+                            .buttonStyle(.plain)
+
+                            Button {
+                                Task {
+                                    if let payload = try? await coreClient.getAttachmentBytes(attachmentId: att.id),
+                                       let data = Data(base64Encoded: payload.dataBase64) {
+                                        AttachmentQuickLookController.shared.saveWithPanel(filename: att.filename, data: data)
+                                    } else {
+                                        inboxVM.errorMessage = "无法保存附件：\(att.filename)"
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "arrow.down.circle")
+                                    .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.10)))
+                            .buttonStyle(.plain)
+                            .help("另存为…")
                         }
-                        .buttonStyle(.plain)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.10)))
                     }
                 }
             }
@@ -811,13 +937,27 @@ struct ReadingPaneView: View {
         let compose = ComposeMessage(
             accountId: detail.summary.accountId,
             to: [detail.summary.from],
-            subject: detail.summary.subject.hasPrefix("Re:") ? detail.summary.subject : "Re: \(detail.summary.subject)",
+            subject: detail.summary.subject.lowercased().hasPrefix("re:") ? detail.summary.subject : "Re: \(detail.summary.subject)",
             textBody: trimmed,
             inReplyTo: detail.summary.messageIdHeader
         )
+        let accEmail = inboxVM.accounts.first(where: { $0.id == detail.summary.accountId })?.email ?? detail.summary.accountId
+        let acc = inboxVM.accounts.first(where: { $0.id == detail.summary.accountId })
+        let ks = keychainStore
         Task {
-            try? await coreClient.sendMessage(compose, credentials: .password(username: "", secret: ""), localRef: UUID().uuidString)
-            inboxVM.toastMessage = "快速回复已加入发送队列"
+            do {
+                let creds: CredentialPayload
+                if acc?.authKind == .oauth2Pkce, let tokens = try? ks.loadOAuthTokens(accountId: detail.summary.accountId) {
+                    creds = .oauth2(accessToken: tokens.accessToken, refreshToken: tokens.refreshToken, expiresAt: tokens.expiresAt, scope: tokens.scope)
+                } else {
+                    let pwd = (try? ks.loadPassword(accountId: detail.summary.accountId)) ?? ""
+                    creds = .password(username: accEmail, secret: pwd)
+                }
+                try await coreClient.sendMessage(compose, credentials: creds, localRef: UUID().uuidString)
+                inboxVM.toastMessage = "快速回复已发送"
+            } catch {
+                inboxVM.errorMessage = "快速回复发送失败：\(error.localizedDescription)"
+            }
         }
     }
 }
@@ -892,13 +1032,21 @@ struct SmartExtractionCardView: View {
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.orange.opacity(0.28)))
 
         case let .logistics(log):
+            let statusStr = log.status ?? "运输中"
+            let progress: Double = {
+                let s = statusStr.lowercased()
+                if s.contains("签收") || s.contains("送达") || s.contains("delivered") { return 1.0 }
+                if s.contains("派送") || s.contains("out for") { return 0.85 }
+                if s.contains("运输") || s.contains("转运") || s.contains("到达") || s.contains("transit") { return 0.55 }
+                return 0.25
+            }()
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("📦 物流自动提取 · \(log.carrier ?? "快递")")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.green)
-                        Text(log.status ?? "运输中")
+                        Text(statusStr)
                             .font(.callout.weight(.semibold))
                         Text("单号：\(log.trackingNumber)")
                             .font(.caption.monospaced())
@@ -913,7 +1061,7 @@ struct SmartExtractionCardView: View {
                     .buttonStyle(.bordered)
                 }
 
-                ProgressView(value: 0.85)
+                ProgressView(value: progress)
                     .tint(.green)
                 HStack {
                     Text("已揽收"); Spacer()

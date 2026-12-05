@@ -25,8 +25,21 @@ public enum WebViewNavigationDisposition: Equatable, Sendable {
     case block
 }
 
+public struct InlineAttachmentPayload: Equatable, Sendable {
+    public let contentId: String
+    public let contentType: String
+    public let dataBase64: String
+
+    public init(contentId: String, contentType: String, dataBase64: String) {
+        self.contentId = contentId
+        self.contentType = contentType
+        self.dataBase64 = dataBase64
+    }
+}
+
 public protocol HTMLSanitizerProtocol: Sendable {
     func sanitize(_ rawHTML: String, blockRemoteImages: Bool) -> SanitizedHTMLResult
+    func resolveInlineCIDs(in html: String, attachments: [InlineAttachmentPayload]) -> String
     func navigationDisposition(for url: URL?) -> WebViewNavigationDisposition
 }
 
@@ -114,6 +127,20 @@ public final class HTMLSanitizer: HTMLSanitizerProtocol {
             remoteImagesBlocked: remoteBlocked,
             strippedScriptsCount: strippedScripts
         )
+    }
+
+    public func resolveInlineCIDs(in html: String, attachments: [InlineAttachmentPayload]) -> String {
+        guard !attachments.isEmpty else { return html }
+        var output = html
+        for att in attachments {
+            let cleanCid = att.contentId
+                .trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanCid.isEmpty else { continue }
+            let dataURI = "data:\(att.contentType);base64,\(att.dataBase64)"
+            output = output.replacingOccurrences(of: "cid:\(cleanCid)", with: dataURI, options: .caseInsensitive)
+        }
+        return output
     }
 
     public func navigationDisposition(for url: URL?) -> WebViewNavigationDisposition {

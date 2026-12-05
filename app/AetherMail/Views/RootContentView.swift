@@ -5,10 +5,16 @@ import SwiftUI
 @MainActor
 @Observable
 public final class AppController {
+    private static let syncIntervalKey = "AetherMail.SyncIntervalSeconds"
+
     public var coreClient: any CoreClientProtocol
     public let keychainStore: KeychainStore
     public let sanitizer: HTMLSanitizer
+    public let updater: AppUpdaterService
     public var isDemoMode: Bool
+    public var syncIntervalSeconds: Int {
+        didSet { UserDefaults.standard.set(syncIntervalSeconds, forKey: Self.syncIntervalKey) }
+    }
 
     public var inboxVM: InboxViewModel
     public var searchVM: SearchViewModel
@@ -16,34 +22,40 @@ public final class AppController {
     public var composeVM: ComposeViewModel
     public var showAddAccountModal: Bool = false
 
+    private let draftStorage: FileDraftStorage
     private var eventLoopTask: Task<Void, Never>?
+    private var backgroundSyncTask: Task<Void, Never>?
 
     public init(seedDemo: Bool = CommandLine.arguments.contains("--seed-demo")) {
         self.keychainStore = KeychainStore()
         self.sanitizer = HTMLSanitizer()
+        self.updater = AppUpdaterService()
         self.isDemoMode = seedDemo
+        let savedInterval = UserDefaults.standard.object(forKey: Self.syncIntervalKey) as? Int
+        self.syncIntervalSeconds = savedInterval ?? 180
+
+        let supportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let appDir = supportDir.appendingPathComponent("AetherMail", isDirectory: true)
+        let dataDir = appDir.appendingPathComponent("data", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        self.draftStorage = FileDraftStorage(fileURL: appDir.appendingPathComponent("draft.json"))
 
         let client: any CoreClientProtocol
         if seedDemo {
             client = DemoCoreClient()
+        } else if let live = try? AetherCoreClient(config: CoreConfig(dataDir: dataDir.path, logLevel: "info", enableSearch: true)) {
+            client = live
         } else {
-            let supportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-                ?? FileManager.default.temporaryDirectory
-            let dataDir = supportDir.appendingPathComponent("AetherMail/data", isDirectory: true)
-            try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
-            if let live = try? AetherCoreClient(config: CoreConfig(dataDir: dataDir.path, logLevel: "info", enableSearch: true)) {
-                client = live
-            } else {
-                client = DemoCoreClient()
-                self.isDemoMode = true
-            }
+            client = DemoCoreClient()
+            self.isDemoMode = true
         }
 
         self.coreClient = client
         self.inboxVM = InboxViewModel(coreClient: client)
         self.searchVM = SearchViewModel(coreClient: client)
         self.rulesVM = RulesViewModel(coreClient: client)
-        self.composeVM = ComposeViewModel(coreClient: client)
+        self.composeVM = ComposeViewModel(coreClient: client, draftStorage: draftStorage)
     }
 
     public func bootstrap() async {
@@ -51,6 +63,16 @@ public final class AppController {
         await inboxVM.loadInitial()
         await rulesVM.loadRules()
         startEventLoop()
+        restartBackgroundSyncLoop()
+
+        if !CommandLine.arguments.contains("--capture-ui") {
+            if !isDemoMode && !inboxVM.accounts.isEmpty {
+                Task { await syncNow() }
+            }
+            if updater.autoCheckOnLaunch {
+                Task { await updater.checkForUpdates(userInitiated: false) }
+            }
+        }
     }
 
     public func switchToDemoMode() async {
@@ -60,11 +82,50 @@ public final class AppController {
         self.inboxVM = InboxViewModel(coreClient: demo)
         self.searchVM = SearchViewModel(coreClient: demo)
         self.rulesVM = RulesViewModel(coreClient: demo)
-        self.composeVM = ComposeViewModel(coreClient: demo)
+        self.composeVM = ComposeViewModel(coreClient: demo, draftStorage: draftStorage)
         await inboxVM.loadInitial()
         await rulesVM.loadRules()
         startEventLoop()
         inboxVM.toastMessage = "已加载示例数据（Gmail · QQ 邮箱 · Outlook）"
+    }
+
+    public func syncNow(fullSync: Bool = false) async {
+        if isDemoMode {
+            await simulateIncomingMail()
+        } else {
+            await inboxVM.syncAllAccounts(keychainStore: keychainStore, fullSync: fullSync)
+        }
+    }
+
+    public func syncSingleAccount(_ account: AccountConfig) async {
+        guard !isDemoMode else {
+            await simulateIncomingMail()
+            return
+        }
+        let creds: CredentialPayload?
+        if account.authKind == .oauth2Pkce, let tokens = try? keychainStore.loadOAuthTokens(accountId: account.id) {
+            creds = .oauth2(
+                accessToken: tokens.accessToken,
+                refreshToken: tokens.refreshToken,
+                expiresAt: tokens.expiresAt,
+                scope: tokens.scope
+            )
+        } else if let pwd = try? keychainStore.loadPassword(accountId: account.id) {
+            creds = .password(username: account.email, secret: pwd)
+        } else {
+            creds = nil
+        }
+        guard let creds else {
+            inboxVM.errorMessage = "账号 \(account.email) 缺少钥匙串凭据，请重新接入"
+            return
+        }
+        do {
+            try await coreClient.syncAccount(accountId: account.id, credentials: creds, fullSync: false)
+            await inboxVM.loadInitial()
+            inboxVM.toastMessage = "已同步 \(account.email)"
+        } catch {
+            inboxVM.errorMessage = "\(account.email) 同步失败：\(error.localizedDescription)"
+        }
     }
 
     public func simulateIncomingMail() async {
@@ -86,6 +147,22 @@ public final class AppController {
                     serviceName: otp.serviceName,
                     messageId: firstOtp.id
                 )
+            }
+        }
+    }
+
+    public func restartBackgroundSyncLoop() {
+        backgroundSyncTask?.cancel()
+        backgroundSyncTask = nil
+        guard !isDemoMode, syncIntervalSeconds > 0 else { return }
+        let intervalNs = UInt64(syncIntervalSeconds) * 1_000_000_000
+        backgroundSyncTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: intervalNs)
+                guard let self, !Task.isCancelled else { break }
+                if !self.inboxVM.accounts.isEmpty {
+                    await self.inboxVM.syncAllAccounts(keychainStore: self.keychainStore, fullSync: false)
+                }
             }
         }
     }
@@ -129,13 +206,19 @@ struct RootContentView: View {
                     SidebarPaneView(
                         inboxVM: controller.inboxVM,
                         rulesVM: controller.rulesVM,
-                        onOpenAddAccount: { controller.showAddAccountModal = true }
+                        onOpenAddAccount: { controller.showAddAccountModal = true },
+                        onSyncAccount: { acc in Task { await controller.syncSingleAccount(acc) } },
+                        onDeleteAccount: { acc in
+                            Task { await controller.inboxVM.deleteAccount(id: acc.id, keychainStore: controller.keychainStore) }
+                        }
                     )
                     .frame(minWidth: 210, idealWidth: 235, maxWidth: 280)
 
                     if controller.inboxVM.selectedView == .rules {
-                        RulesWorkspaceView(rulesVM: controller.rulesVM)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        RulesWorkspaceView(rulesVM: controller.rulesVM) {
+                            await controller.inboxVM.loadInitial()
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
                         MailListPaneView(inboxVM: controller.inboxVM)
                             .frame(minWidth: 300, idealWidth: 350, maxWidth: 440)
@@ -143,9 +226,13 @@ struct RootContentView: View {
                         ReadingPaneView(
                             inboxVM: controller.inboxVM,
                             coreClient: controller.coreClient,
+                            keychainStore: controller.keychainStore,
                             sanitizer: controller.sanitizer,
                             onReply: { detail in
                                 controller.composeVM.openReply(to: detail, accounts: controller.inboxVM.accounts)
+                            },
+                            onReplyAll: { detail in
+                                controller.composeVM.openReplyAll(to: detail, accounts: controller.inboxVM.accounts)
                             },
                             onForward: { detail in
                                 controller.composeVM.openForward(original: detail, accounts: controller.inboxVM.accounts)
@@ -203,6 +290,18 @@ struct RootContentView: View {
                 }
             }
 
+            if controller.updater.isPresented {
+                ZStack {
+                    Color.black.opacity(0.45)
+                        .ignoresSafeArea()
+                        .onTapGesture { controller.updater.isPresented = false }
+                    UpdateModalView(updater: controller.updater)
+                        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 16))
+                        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.primary.opacity(0.14)))
+                        .shadow(radius: 28)
+                }
+            }
+
             floatingToasts
         }
         .frame(minWidth: 1020, minHeight: 660)
@@ -212,6 +311,12 @@ struct RootContentView: View {
         }
         .onAppear { installKeyboardMonitor() }
         .onDisappear { removeKeyboardMonitor() }
+    }
+
+    private var hasUpdateAvailable: Bool {
+        if case .available = controller.updater.state { return true }
+        if case .readyToInstall = controller.updater.state { return true }
+        return false
     }
 
     private var topUnifiedToolbar: some View {
@@ -268,14 +373,34 @@ struct RootContentView: View {
 
             HStack(spacing: 8) {
                 Button {
-                    Task { await controller.simulateIncomingMail() }
+                    Task { await controller.updater.checkForUpdates(userInitiated: true) }
                 } label: {
                     HStack(spacing: 5) {
-                        Circle().fill(.green).frame(width: 7, height: 7)
-                        Text("模拟主动收信")
+                        if hasUpdateAvailable {
+                            Circle().fill(.orange).frame(width: 7, height: 7)
+                        } else {
+                            Image(systemName: "arrow.down.circle")
+                        }
+                        Text(hasUpdateAvailable ? "发现新版本" : "检查更新")
                     }
                 }
                 .buttonStyle(.bordered)
+                .help("检查在线更新 (v\(controller.updater.currentVersion))")
+
+                Button {
+                    Task { await controller.syncNow() }
+                } label: {
+                    HStack(spacing: 5) {
+                        if controller.inboxVM.isSyncing {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Circle().fill(.green).frame(width: 7, height: 7)
+                        }
+                        Text(controller.isDemoMode ? "模拟主动收信" : "同步邮件")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .disabled(controller.inboxVM.isSyncing)
 
                 Button {
                     controller.composeVM.open(accounts: controller.inboxVM.accounts)
@@ -315,6 +440,27 @@ struct RootContentView: View {
                 .shadow(radius: 12)
             }
 
+            if let errorToast = controller.inboxVM.errorMessage ?? controller.rulesVM.errorMessage ?? controller.composeVM.errorMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(errorToast)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(2)
+                    Button("✕") {
+                        controller.inboxVM.errorMessage = nil
+                        controller.rulesVM.errorMessage = nil
+                        controller.composeVM.errorMessage = nil
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.orange.opacity(0.35)))
+                .shadow(radius: 10)
+            }
+
             if let toast = controller.inboxVM.toastMessage ?? controller.rulesVM.toastMessage {
                 HStack(spacing: 8) {
                     Circle().fill(.green).frame(width: 7, height: 7)
@@ -344,7 +490,6 @@ struct RootContentView: View {
     private func installKeyboardMonitor() {
         removeKeyboardMonitor()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            // Esc closes modals
             if event.keyCode == 53 {
                 if controller.searchVM.isPresented {
                     controller.searchVM.close()
@@ -358,11 +503,14 @@ struct RootContentView: View {
                     controller.composeVM.isPresented = false
                     return nil
                 }
+                if controller.updater.isPresented {
+                    controller.updater.isPresented = false
+                    return nil
+                }
                 return event
             }
 
-            // Do not intercept typing inside text fields/editors or when modals are open
-            if controller.searchVM.isPresented || controller.composeVM.isPresented || controller.showAddAccountModal {
+            if controller.searchVM.isPresented || controller.composeVM.isPresented || controller.showAddAccountModal || controller.updater.isPresented {
                 return event
             }
             if let responder = NSApp.keyWindow?.firstResponder,
@@ -434,8 +582,24 @@ struct RootContentView: View {
         captureMainWindow(to: outputDir.appendingPathComponent("shot_04_add_account.png"))
         controller.showAddAccountModal = false
 
+        controller.updater.state = .available(AppcastManifest(
+            version: "1.2.0",
+            build: 3,
+            releaseDate: "2026-12-06T12:00:00Z",
+            notesMarkdown: "- 优化百万级本地索引内存占用\n- 增强 QQ 邮箱 IMAP IDLE 断线重连稳定性",
+            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v1.2.0/AetherMail-1.2.0-arm64.zip",
+            sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            sizeBytes: 17_400_000,
+            minMacos: "15.0"
+        ))
+        controller.updater.isPresented = true
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        captureMainWindow(to: outputDir.appendingPathComponent("shot_05_updater.png"))
+        controller.updater.isPresented = false
+
         try? await Task.sleep(nanoseconds: 200_000_000)
         NSApplication.shared.terminate(nil)
+        exit(0)
     }
 
     private func captureMainWindow(to url: URL) {
@@ -484,6 +648,14 @@ struct MenuBarHelperView: View {
             Button("打开主窗口") {
                 NSApp.activate(ignoringOtherApps: true)
                 openWindow(id: "main")
+            }
+            Button("同步全部邮箱") {
+                Task { await controller.syncNow() }
+            }
+            Button("检查更新…") {
+                NSApp.activate(ignoringOtherApps: true)
+                openWindow(id: "main")
+                Task { await controller.updater.checkForUpdates(userInitiated: true) }
             }
             Button("写邮件") {
                 NSApp.activate(ignoringOtherApps: true)

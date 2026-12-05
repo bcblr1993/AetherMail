@@ -7,10 +7,12 @@ struct SafeHTMLWebView: NSViewRepresentable {
     let html: String
     let blockRemoteImages: Bool
     let sanitizer: HTMLSanitizer
+    var inlineAttachments: [InlineAttachmentPayload] = []
+    @Binding var contentHeight: CGFloat
     @Environment(\.colorScheme) private var colorScheme
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(sanitizer: sanitizer)
+        Coordinator(sanitizer: sanitizer, contentHeight: $contentHeight)
     }
 
     func makeNSView(context: Context) -> WKWebView {
@@ -25,29 +27,31 @@ struct SafeHTMLWebView: NSViewRepresentable {
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
-        let sanitized = sanitizer.sanitize(html, blockRemoteImages: blockRemoteImages)
+        let withInline = sanitizer.resolveInlineCIDs(in: html, attachments: inlineAttachments)
+        let sanitized = sanitizer.sanitize(withInline, blockRemoteImages: blockRemoteImages)
         let isDark = colorScheme == .dark
-        let wrapped = Self.wrapDocument(sanitized.html, isDark: isDark)
+        let wrapped = Self.wrapDocument(sanitized.html, isDark: isDark, blockRemoteImages: blockRemoteImages)
         if context.coordinator.lastLoadedHTML != wrapped {
             context.coordinator.lastLoadedHTML = wrapped
             webView.loadHTMLString(wrapped, baseURL: nil)
         }
     }
 
-    private static func wrapDocument(_ bodyHTML: String, isDark: Bool) -> String {
+    private static func wrapDocument(_ bodyHTML: String, isDark: Bool, blockRemoteImages: Bool) -> String {
         let textColor = isDark ? "#E5E7EB" : "#111827"
         let mutedColor = isDark ? "#9CA3AF" : "#6B7280"
         let borderColor = isDark ? "rgba(255,255,255,0.12)" : "rgba(0,0,0,0.1)"
         let linkColor = isDark ? "#60A5FA" : "#2563EB"
+        let imgPolicy = blockRemoteImages ? "cid: data:" : "cid: https: http: data:"
         return """
         <!doctype html>
         <html>
         <head>
           <meta charset="utf-8" />
-          <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src cid: https: http: data:; style-src 'unsafe-inline';" />
+          <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src \(imgPolicy); style-src 'unsafe-inline';" />
           <style>
             :root { color-scheme: \(isDark ? "dark" : "light"); }
-            body {
+            html, body {
               margin: 0;
               padding: 4px 2px;
               font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
@@ -68,6 +72,7 @@ struct SafeHTMLWebView: NSViewRepresentable {
               font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
               font-size: 12px;
             }
+            table { max-width: 100%; border-collapse: collapse; }
             img { max-width: 100%; height: auto; border-radius: 8px; }
           </style>
         </head>
@@ -78,10 +83,29 @@ struct SafeHTMLWebView: NSViewRepresentable {
 
     final class Coordinator: NSObject, WKNavigationDelegate {
         let sanitizer: HTMLSanitizer
+        @Binding var contentHeight: CGFloat
         var lastLoadedHTML: String = ""
 
-        init(sanitizer: HTMLSanitizer) {
+        init(sanitizer: HTMLSanitizer, contentHeight: Binding<CGFloat>) {
             self.sanitizer = sanitizer
+            self._contentHeight = contentHeight
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            webView.evaluateJavaScript("Math.max(document.body.scrollHeight, document.documentElement.scrollHeight)") { result, _ in
+                if let h = result as? CGFloat, h > 40 {
+                    Task { @MainActor in
+                        self.contentHeight = max(240, min(h + 24, 4800))
+                    }
+                } else if let n = result as? NSNumber {
+                    let h = CGFloat(truncating: n)
+                    if h > 40 {
+                        Task { @MainActor in
+                            self.contentHeight = max(240, min(h + 24, 4800))
+                        }
+                    }
+                }
+            }
         }
 
         func webView(
@@ -114,7 +138,8 @@ final class AttachmentQuickLookController: NSObject, @preconcurrency QLPreviewPa
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("aethermail-quicklook", isDirectory: true)
         try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        let targetURL = tempDir.appendingPathComponent(filename)
+        let safeName = (filename as NSString).lastPathComponent
+        let targetURL = tempDir.appendingPathComponent(safeName.isEmpty ? "attachment" : safeName)
         try? data.write(to: targetURL)
         self.previewURL = targetURL
 
@@ -122,6 +147,15 @@ final class AttachmentQuickLookController: NSObject, @preconcurrency QLPreviewPa
             panel.dataSource = self
             panel.reloadData()
             panel.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    func saveWithPanel(filename: String, data: Data) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = filename
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let dest = panel.url {
+            try? data.write(to: dest)
         }
     }
 

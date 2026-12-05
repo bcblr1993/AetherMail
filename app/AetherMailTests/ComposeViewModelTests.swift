@@ -146,4 +146,29 @@ final class ComposeViewModelTests: XCTestCase {
         XCTAssertTrue(vm.bodyText.contains("ccsvc@message.cmbchina.com"))
         XCTAssertTrue(vm.bodyText.contains("本期应还金额：¥4,280.50"))
     }
+
+    func testFileDraftStorageRoundtripAndClear() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aethermail-draft-test-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+
+        let draftFile = dir.appendingPathComponent("draft.json")
+        let storage = FileDraftStorage(fileURL: draftFile)
+        let draft = ComposeDraft(
+            accountId: "acc-qq",
+            toText: "dest@qq.com",
+            ccText: "cc@qq.com",
+            subject: "持久化草稿",
+            bodyText: "草稿正文",
+            attachments: []
+        )
+        await storage.saveDraft(draft)
+        let loaded = await storage.loadDraft()
+        XCTAssertEqual(loaded?.subject, "持久化草稿")
+        XCTAssertEqual(loaded?.ccText, "cc@qq.com")
+
+        await storage.clearDraft()
+        let afterClear = await storage.loadDraft()
+        XCTAssertNil(afterClear)
+    }
 }

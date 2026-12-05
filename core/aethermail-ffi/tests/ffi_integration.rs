@@ -523,6 +523,62 @@ fn ffi01_end_to_end_sync_search_auto_rules_and_send_via_c_abi() {
             ..
         } if local_ref == "local-out-1"
     )));
+
+    // 9. Verify sent message persisted in local Sent folder and indexed in Tantivy
+    let sent_page: RpcResponse<MessagePage> = invoke_json(
+        guard.0,
+        "list-sent",
+        RpcCommand::ListMessages {
+            query: ListMessagesQuery {
+                account_id: Some("acc-gmail".into()),
+                folder_role: Some(aethermail_types::FolderRole::Sent),
+                limit: 10,
+                ..Default::default()
+            },
+        },
+    );
+    assert_eq!(sent_page.result.unwrap().items.len(), 1);
+
+    let sent_search: RpcResponse<SearchResponse> = invoke_json(
+        guard.0,
+        "srch-sent",
+        RpcCommand::SearchMessages {
+            request: SearchRequest {
+                query: "Hello from FFI".into(),
+                account_id: Some("acc-gmail".into()),
+                limit: 10,
+                offset: 0,
+                highlight: false,
+            },
+        },
+    );
+    assert_eq!(sent_search.result.unwrap().total_hits, 1);
+
+    // 10. Verify "trash" sentinel moves message to Trash role folder
+    let trash_resp: RpcResponse<bool> = invoke_json(
+        guard.0,
+        "trash-1",
+        RpcCommand::MutateMessages {
+            message_ids: vec![msg_id],
+            mutation: MessageMutation::MoveToFolder {
+                folder_id: "trash".into(),
+            },
+        },
+    );
+    assert!(trash_resp.ok);
+    let trash_page: RpcResponse<MessagePage> = invoke_json(
+        guard.0,
+        "list-trash",
+        RpcCommand::ListMessages {
+            query: ListMessagesQuery {
+                account_id: Some("acc-gmail".into()),
+                folder_role: Some(aethermail_types::FolderRole::Trash),
+                limit: 10,
+                ..Default::default()
+            },
+        },
+    );
+    assert_eq!(trash_page.result.unwrap().items.len(), 1);
 }
 
 #[test]

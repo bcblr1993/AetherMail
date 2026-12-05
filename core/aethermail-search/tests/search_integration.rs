@@ -521,3 +521,42 @@ fn sr04_incremental_add_update_delete_rebuild() {
     assert_eq!(search_simple(&index, "GammaSubject"), vec!["inc-1"]);
     assert_eq!(search_simple(&index, "BetaSubject"), vec!["inc-2"]);
 }
+
+#[test]
+fn sr05_html_only_body_and_attachment_filenames_are_searchable() {
+    let dir = TestDir::new("sr05-html-att");
+    let index = MailSearchIndex::open(dir.path()).expect("open search index");
+    let now = Utc::now();
+
+    let mut html_only = make_msg(
+        "html-only-1",
+        "acc-qq",
+        Some("京东商城"),
+        "order@jd.com",
+        "user@qq.com",
+        "订单发货通知",
+        "",
+        now,
+        MessageCategory::Logistics,
+        false,
+        true,
+    );
+    html_only.text_body = None;
+    html_only.summary.snippet = String::new();
+    html_only.html_body = Some(
+        "<html><head><style>.hiddenClass{color:red;}</style></head><body><p>您的机械键盘包裹已通过&nbsp;京东快递&nbsp;发出，单号 <b>JDVA99887766</b>。</p></body></html>"
+            .to_string(),
+    );
+    html_only.attachments[0].filename = "京东电子发票_202612.pdf".to_string();
+
+    index.index_message(&html_only).expect("index html-only message");
+    index.commit().expect("commit");
+
+    assert_eq!(search_simple(&index, "JDVA99887766"), vec!["html-only-1"]);
+    assert_eq!(search_simple(&index, "机械键盘"), vec!["html-only-1"]);
+    assert_eq!(search_simple(&index, "京东电子发票"), vec!["html-only-1"]);
+    assert!(
+        search_simple(&index, "hiddenClass").is_empty(),
+        "CSS inside <style> tags must not pollute search index"
+    );
+}

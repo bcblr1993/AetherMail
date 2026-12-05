@@ -1,18 +1,95 @@
+import AppKit
 import SwiftUI
+
+@MainActor
+final class AetherMailAppDelegate: NSObject, NSApplicationDelegate {
+    let controller = AppController()
+    private var fallbackWindow: NSWindow?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            self?.ensureMainWindowVisible()
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            ensureMainWindowVisible()
+        }
+        return true
+    }
+
+    func ensureMainWindowVisible() {
+        if let existing = NSApp.windows.first(where: { $0.frame.width >= 400 }) {
+            existing.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        if let fallbackWindow {
+            fallbackWindow.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1240, height: 780),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "AetherMail"
+        window.minSize = NSSize(width: 1020, height: 660)
+        window.center()
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: RootContentView(controller: controller))
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        fallbackWindow = window
+    }
+}
 
 @main
 struct AetherMailApp: App {
-    @State private var controller = AppController()
+    @NSApplicationDelegateAdaptor(AetherMailAppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        WindowGroup("AetherMail", id: "main") {
-            RootContentView(controller: controller)
+        Window("AetherMail", id: "main") {
+            RootContentView(controller: appDelegate.controller)
         }
         .windowStyle(.titleBar)
         .defaultSize(width: 1240, height: 780)
+        .defaultLaunchBehavior(.presented)
+        .commands {
+            CommandGroup(after: .appInfo) {
+                Button("检查更新…") {
+                    Task { await appDelegate.controller.updater.checkForUpdates(userInitiated: true) }
+                }
+            }
+            CommandMenu("邮箱") {
+                Button("写新邮件") {
+                    appDelegate.controller.composeVM.open(accounts: appDelegate.controller.inboxVM.accounts)
+                }
+                .keyboardShortcut("n", modifiers: .command)
+
+                Button("立即同步全部邮箱") {
+                    Task { await appDelegate.controller.syncNow() }
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+
+                Button("添加邮箱账号…") {
+                    appDelegate.controller.showAddAccountModal = true
+                }
+            }
+        }
+
+        Settings {
+            SettingsView(controller: appDelegate.controller)
+        }
 
         MenuBarExtra("AetherMail", systemImage: "envelope.badge") {
-            MenuBarHelperView(controller: controller)
+            MenuBarHelperView(controller: appDelegate.controller)
         }
         .menuBarExtraStyle(.window)
     }

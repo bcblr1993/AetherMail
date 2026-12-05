@@ -556,6 +556,102 @@ async fn sy03_smtp_send_with_attachment_and_outbox_retry() {
     assert!(st.received_data[0].contains("application/pdf"));
 }
 
+#[test]
+fn sy03_decodes_imap_modified_utf7_chinese_folders() {
+    use aethermail_sync::imap::decode_imap_mutf7;
+    assert_eq!(decode_imap_mutf7("&V4NXPpCuTvY-"), "垃圾邮件");
+    assert_eq!(decode_imap_mutf7("&XfJT0ZAB-"), "已发送");
+    assert_eq!(decode_imap_mutf7("&XfJSIJZk-"), "已删除");
+    assert_eq!(decode_imap_mutf7("&g0l6P3ux-"), "草稿箱");
+    assert_eq!(decode_imap_mutf7("A&-B"), "A&B");
+    assert_eq!(decode_imap_mutf7("INBOX"), "INBOX");
+}
+
+#[tokio::test]
+async fn sy03_smtp_auth_login_fallback_and_gmail_app_password_routing() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let smtp_port = listener.local_addr().unwrap().port();
+    let received = Arc::new(Mutex::new(Vec::<String>::new()));
+    let received_clone = Arc::clone(&received);
+
+    tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else { return };
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let _ = write_half.write_all(b"220 login-only.smtp.local ESMTP\r\n").await;
+        let mut line = String::new();
+        let mut in_data = false;
+        let mut data_buf = String::new();
+        loop {
+            line.clear();
+            let Ok(n) = reader.read_line(&mut line).await else { break };
+            if n == 0 { break; }
+            if in_data {
+                if line.trim_end_matches(&['\r', '\n'][..]) == "." {
+                    in_data = false;
+                    received_clone.lock().unwrap().push(data_buf.clone());
+                    data_buf.clear();
+                    let _ = write_half.write_all(b"250 2.0.0 OK queued\r\n").await;
+                } else {
+                    data_buf.push_str(&line);
+                }
+                continue;
+            }
+            let upper = line.trim().to_ascii_uppercase();
+            if upper.starts_with("EHLO") {
+                let _ = write_half.write_all(b"250-login-only\r\n250 AUTH LOGIN\r\n").await;
+            } else if upper == "AUTH LOGIN" {
+                let _ = write_half.write_all(b"334 VXNlcm5hbWU6\r\n").await;
+                let mut u = String::new();
+                let _ = reader.read_line(&mut u).await;
+                let _ = write_half.write_all(b"334 UGFzc3dvcmQ6\r\n").await;
+                let mut p = String::new();
+                let _ = reader.read_line(&mut p).await;
+                let _ = write_half.write_all(b"235 Authentication succeeded\r\n").await;
+            } else if upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
+                let _ = write_half.write_all(b"250 OK\r\n").await;
+            } else if upper == "DATA" {
+                in_data = true;
+                let _ = write_half.write_all(b"354 End data\r\n").await;
+            } else if upper == "QUIT" {
+                let _ = write_half.write_all(b"221 Bye\r\n").await;
+                break;
+            } else {
+                let _ = write_half.write_all(b"250 OK\r\n").await;
+            }
+        }
+    });
+
+    let mut account = imap_account(ProviderKind::Gmail, 0, smtp_port);
+    account.email = "alex@gmail.com".to_string();
+    account.auth_kind = AuthKind::AppPassword;
+    let creds = CredentialPayload::Password {
+        username: "alex@gmail.com".into(),
+        secret: "gmail-app-password".into(),
+    };
+    let compose = ComposeMessage {
+        account_id: account.id.clone(),
+        to: vec![EmailAddress { name: None, address: "bob@example.com".into() }],
+        cc: vec![],
+        bcc: vec![],
+        subject: "中文主题测试".into(),
+        text_body: Some("正文".into()),
+        html_body: None,
+        in_reply_to: None,
+        references: vec![],
+        attachments: vec![],
+    };
+
+    let coordinator = MailSyncCoordinator::new();
+    let res = coordinator
+        .send_message_with_retry(&account, &creds, &compose, &RetryPolicy::default())
+        .await
+        .expect("Gmail AppPassword via SMTP AUTH LOGIN should succeed");
+    assert!(res.is_some());
+    let raw = received.lock().unwrap()[0].clone();
+    assert!(raw.contains("=?UTF-8?B?"), "non-ASCII subject should be RFC2047 encoded: {raw}");
+}
+
 #[tokio::test]
 async fn sy04_imap_authenticationfailed_returns_auth_error_without_retry_loop() {
     let imap_state = Arc::new(Mutex::new(ImapMockState {

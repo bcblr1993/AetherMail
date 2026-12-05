@@ -10,6 +10,7 @@ struct SearchModalView: View {
     let onSelectMessage: (String) async -> Void
 
     @FocusState private var isInputFocused: Bool
+    @State private var highlightedIndex: Int = 0
 
     var body: some View {
         ZStack {
@@ -29,7 +30,12 @@ struct SearchModalView: View {
                     .font(.body)
                     .focused($isInputFocused)
                     .onSubmit {
-                        Task { await searchVM.executeSearchNow() }
+                        if searchVM.results.indices.contains(highlightedIndex) {
+                            let hit = searchVM.results[highlightedIndex]
+                            Task { await searchVM.selectResult(hit, onJump: onSelectMessage) }
+                        } else {
+                            Task { await searchVM.executeSearchNow() }
+                        }
                     }
 
                     Text("\(searchVM.tookMs) ms")
@@ -68,6 +74,19 @@ struct SearchModalView: View {
 
                 Divider()
 
+                if let err = searchVM.errorMessage {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(12)
+                    .background(Color.orange.opacity(0.08))
+                }
+
                 if searchVM.results.isEmpty {
                     VStack(spacing: 8) {
                         Text(searchVM.query.isEmpty ? "输入关键词开始极速全文检索" : "未找到匹配「\(searchVM.query)」的邮件")
@@ -78,7 +97,7 @@ struct SearchModalView: View {
                 } else {
                     ScrollView {
                         LazyVStack(spacing: 4) {
-                            ForEach(searchVM.results) { hit in
+                            ForEach(Array(searchVM.results.enumerated()), id: \.element.id) { idx, hit in
                                 Button {
                                     Task {
                                         await searchVM.selectResult(hit, onJump: onSelectMessage)
@@ -86,7 +105,8 @@ struct SearchModalView: View {
                                 } label: {
                                     SearchHitRow(
                                         hit: hit,
-                                        providerColor: accounts.first(where: { $0.id == hit.message.accountId })?.provider.badgeColor ?? .gray
+                                        providerColor: accounts.first(where: { $0.id == hit.message.accountId })?.provider.badgeColor ?? .gray,
+                                        isHighlighted: idx == highlightedIndex
                                     )
                                 }
                                 .buttonStyle(.plain)
@@ -102,7 +122,7 @@ struct SearchModalView: View {
                 HStack {
                     Text("Tantivy + jieba-rs 中文分词引擎 · 命中 \(searchVM.totalHits) 封")
                     Spacer()
-                    Text("点击任意结果立即跳转")
+                    Text("↑ ↓ 切换 · Return 跳转 · Esc 关闭")
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -117,6 +137,21 @@ struct SearchModalView: View {
             .padding(.top, 56)
             .frame(maxHeight: .infinity, alignment: .top)
         }
+        .onChange(of: searchVM.results.count) { _, _ in
+            highlightedIndex = 0
+        }
+        .onKeyPress(.downArrow) {
+            if !searchVM.results.isEmpty {
+                highlightedIndex = min(searchVM.results.count - 1, highlightedIndex + 1)
+            }
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            if !searchVM.results.isEmpty {
+                highlightedIndex = max(0, highlightedIndex - 1)
+            }
+            return .handled
+        }
         .onAppear {
             isInputFocused = true
             Task { await searchVM.executeSearchNow() }
@@ -127,6 +162,7 @@ struct SearchModalView: View {
 private struct SearchHitRow: View {
     let hit: SearchHit
     let providerColor: Color
+    let isHighlighted: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -149,7 +185,16 @@ private struct SearchHitRow: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
+        .background(
+            isHighlighted
+                ? Color.accentColor.opacity(0.14)
+                : Color(nsColor: .controlBackgroundColor).opacity(0.6),
+            in: RoundedRectangle(cornerRadius: 10)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(isHighlighted ? Color.accentColor.opacity(0.35) : Color.clear, lineWidth: 1)
+        )
     }
 
     private func highlightedAttributedString(_ raw: String) -> AttributedString {
@@ -186,19 +231,28 @@ struct AddAccountModalView: View {
     let keychainStore: any KeychainStoreProtocol
     let onAccountAdded: () async -> Void
 
+    enum OAuthInputMode: String, CaseIterable {
+        case browserPkce = "浏览器 OAuth2 授权"
+        case appPassword = "应用专用密码 (IMAP)"
+        case manualToken = "手动粘贴 Token"
+    }
+
     @State private var selectedProvider: ProviderKind?
     @State private var email = ""
     @State private var displayName = ""
     @State private var secret = ""
+    @State private var oauthClientId = ""
+    @State private var oauthMode: OAuthInputMode = .browserPkce
     @State private var imapHost = ""
     @State private var imapPort = "993"
     @State private var smtpHost = ""
     @State private var smtpPort = "465"
+    @State private var isSubmitting = false
     @State private var statusMessage: String?
 
     private let providers: [(ProviderKind, String, String)] = [
-        (.gmail, "Gmail", "OAuth2 + Gmail REST API"),
-        (.outlook, "Outlook / 365", "OAuth2 + MS Graph API"),
+        (.gmail, "Gmail", "OAuth2 + Gmail REST / 应用密码"),
+        (.outlook, "Outlook / 365", "OAuth2 + MS Graph / IMAP"),
         (.qq, "QQ 邮箱", "IMAP IDLE + GB18030 修复"),
         (.netease163, "网易 163 / 126", "IMAP ID 扩展自动兼容"),
         (.icloud, "iCloud 邮箱", "IMAP + SMTP 自动配置"),
@@ -229,6 +283,7 @@ struct AddAccountModalView: View {
                         Button {
                             selectedProvider = item.0
                             displayName = item.1
+                            statusMessage = nil
                         } label: {
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
@@ -257,14 +312,17 @@ struct AddAccountModalView: View {
             }
         }
         .padding(20)
-        .frame(width: 520)
+        .frame(width: 540)
     }
 
     private func providerConfigForm(provider: ProviderKind) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Button("← 返回选择") { selectedProvider = nil }
-                    .buttonStyle(.borderless)
+                Button("← 返回选择") {
+                    selectedProvider = nil
+                    statusMessage = nil
+                }
+                .buttonStyle(.borderless)
                 Spacer()
                 Text(provider.displayName)
                     .font(.callout.weight(.semibold))
@@ -276,8 +334,26 @@ struct AddAccountModalView: View {
                 .textFieldStyle(.roundedBorder)
 
             if provider == .gmail || provider == .outlook {
-                SecureField("OAuth2 Access Token / Client ID（或授权码）", text: $secret)
-                    .textFieldStyle(.roundedBorder)
+                Picker("认证方式", selection: $oauthMode) {
+                    ForEach(OAuthInputMode.allCases, id: \.self) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                if oauthMode == .browserPkce {
+                    TextField("OAuth2 Client ID", text: $oauthClientId)
+                        .textFieldStyle(.roundedBorder)
+                    Text("将自动启动本地回环接收器并打开浏览器完成 PKCE 授权，之后立即同步收信。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else if oauthMode == .appPassword {
+                    SecureField("应用专用密码 / IMAP 授权码", text: $secret)
+                        .textFieldStyle(.roundedBorder)
+                } else {
+                    SecureField("OAuth2 Access Token", text: $secret)
+                        .textFieldStyle(.roundedBorder)
+                }
             } else {
                 SecureField("应用专用密码 / IMAP 授权码", text: $secret)
                     .textFieldStyle(.roundedBorder)
@@ -295,20 +371,32 @@ struct AddAccountModalView: View {
             }
 
             HStack {
+                if isSubmitting {
+                    ProgressView().controlSize(.small)
+                    Text("正在连接并同步邮箱…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
-                Button("保存并接入") {
+                Button(provider == .gmail || provider == .outlook ? (oauthMode == .browserPkce ? "打开浏览器授权并接入" : "保存并同步") : "保存并同步") {
                     Task { await saveAccount(provider: provider) }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(email.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(isSubmitting || email.trimmingCharacters(in: .whitespaces).isEmpty)
             }
         }
     }
 
     private func saveAccount(provider: ProviderKind) async {
+        isSubmitting = true
+        statusMessage = nil
+        defer { isSubmitting = false }
+
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         let id = "acc-\(provider.rawValue)-\(UUID().uuidString.prefix(8))"
-        let auth: AuthKind = (provider == .gmail || provider == .outlook) ? .oauth2Pkce : .appPassword
+
+        let useOAuth: Bool = (provider == .gmail || provider == .outlook) && oauthMode != .appPassword
+        let auth: AuthKind = useOAuth ? .oauth2Pkce : .appPassword
         let imapEndpoint: ServerEndpoint? = provider == .customImap && !imapHost.isEmpty
             ? ServerEndpoint(host: imapHost, port: UInt16(imapPort) ?? 993, tls: .implicitTls)
             : nil
@@ -316,29 +404,81 @@ struct AddAccountModalView: View {
             ? ServerEndpoint(host: smtpHost, port: UInt16(smtpPort) ?? 465, tls: .implicitTls)
             : nil
 
-        let config = AccountConfig(
-            id: id,
-            email: trimmedEmail,
-            displayName: displayName.isEmpty ? provider.displayName : displayName,
-            provider: provider,
-            authKind: auth,
-            imap: imapEndpoint,
-            smtp: smtpEndpoint
-        )
-
         do {
-            if !secret.isEmpty {
-                if auth == .oauth2Pkce {
-                    try keychainStore.saveOAuthTokens(OAuthTokens(accessToken: secret), accountId: id)
-                } else {
-                    try keychainStore.savePassword(secret, accountId: id)
+            let credentials: CredentialPayload?
+            if useOAuth && oauthMode == .browserPkce {
+                let cid = oauthClientId.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cid.isEmpty else {
+                    statusMessage = "请输入 OAuth2 Client ID（或切换为「应用专用密码」接入）"
+                    return
                 }
+                let server = try await OAuthLoopbackServer()
+                let begin = try await coreClient.beginOAuth2Pkce(
+                    provider: provider,
+                    clientId: cid,
+                    redirectUri: server.redirectURI,
+                    authUrlOverride: nil
+                )
+                if let authURL = URL(string: begin.authorizationUrl) {
+                    NSWorkspace.shared.open(authURL)
+                }
+                let callback = try await server.waitForCallback(timeoutSeconds: 180)
+                let tokenRes = try await coreClient.completeOAuth2Pkce(
+                    provider: provider,
+                    clientId: cid,
+                    code: callback.code,
+                    codeVerifier: begin.codeVerifier,
+                    redirectUri: server.redirectURI,
+                    tokenUrlOverride: nil
+                )
+                try keychainStore.saveOAuthTokens(
+                    OAuthTokens(
+                        accessToken: tokenRes.accessToken,
+                        refreshToken: tokenRes.refreshToken,
+                        expiresAt: tokenRes.expiresAt,
+                        scope: tokenRes.scope
+                    ),
+                    accountId: id
+                )
+                credentials = .oauth2(
+                    accessToken: tokenRes.accessToken,
+                    refreshToken: tokenRes.refreshToken,
+                    expiresAt: tokenRes.expiresAt,
+                    scope: tokenRes.scope
+                )
+            } else if useOAuth {
+                guard !secret.isEmpty else {
+                    statusMessage = "请粘贴 OAuth2 Access Token"
+                    return
+                }
+                try keychainStore.saveOAuthTokens(OAuthTokens(accessToken: secret), accountId: id)
+                credentials = .oauth2(accessToken: secret, refreshToken: nil, expiresAt: nil, scope: nil)
+            } else if !secret.isEmpty {
+                try keychainStore.savePassword(secret, accountId: id)
+                credentials = .password(username: trimmedEmail, secret: secret)
+            } else {
+                credentials = nil
             }
+
+            let config = AccountConfig(
+                id: id,
+                email: trimmedEmail,
+                displayName: displayName.isEmpty ? provider.displayName : displayName,
+                provider: provider,
+                authKind: auth,
+                imap: imapEndpoint,
+                smtp: smtpEndpoint,
+                oauthClientId: oauthClientId.isEmpty ? nil : oauthClientId
+            )
+
             _ = try await coreClient.upsertAccount(config)
+            if let credentials {
+                try? await coreClient.syncAccount(accountId: id, credentials: credentials, fullSync: true)
+            }
             await onAccountAdded()
             isPresented = false
         } catch {
-            statusMessage = "保存失败：\(error.localizedDescription)"
+            statusMessage = "接入失败：\(error.localizedDescription)"
         }
     }
 }
@@ -388,6 +528,18 @@ struct ComposeModalView: View {
                     TextField("name@example.com", text: Binding(
                         get: { composeVM.toText },
                         set: { composeVM.updateDraft(to: $0) }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+                }
+
+                HStack {
+                    Text("抄送")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 60, alignment: .leading)
+                    TextField("可选，多个邮箱用逗号分隔", text: Binding(
+                        get: { composeVM.ccText },
+                        set: { composeVM.updateDraft(cc: $0) }
                     ))
                     .textFieldStyle(.roundedBorder)
                 }
@@ -466,12 +618,15 @@ struct ComposeModalView: View {
 
                 Button("立即发送") {
                     let ks = keychainStore
+                    let accountsSnapshot = composeVM.availableAccounts
                     composeVM.queueSend { accountId in
-                        if let tokens = try? ks.loadOAuthTokens(accountId: accountId) {
+                        let acc = accountsSnapshot.first(where: { $0.id == accountId })
+                        if acc?.authKind == .oauth2Pkce,
+                           let tokens = try? ks.loadOAuthTokens(accountId: accountId) {
                             return .oauth2(accessToken: tokens.accessToken, refreshToken: tokens.refreshToken, expiresAt: tokens.expiresAt, scope: tokens.scope)
                         }
                         let pwd = (try? ks.loadPassword(accountId: accountId)) ?? ""
-                        return .password(username: accountId, secret: pwd)
+                        return .password(username: acc?.email ?? accountId, secret: pwd)
                     }
                     if composeVM.errorMessage == nil {
                         composeVM.isPresented = false
@@ -504,10 +659,23 @@ struct ComposeModalView: View {
 
 struct RulesWorkspaceView: View {
     @Bindable var rulesVM: RulesViewModel
+    let onBackfillApplied: () async -> Void
+
+    enum RuleActionKind: String, CaseIterable {
+        case addLabel = "打标签"
+        case markRead = "标为已读"
+        case star = "加星标"
+        case archive = "自动归档"
+        case skipNotification = "静音免打扰"
+        case markSpam = "移入垃圾邮件"
+    }
+
     @State private var showCreateSheet = false
     @State private var newRuleName = ""
     @State private var newMatchValue = ""
     @State private var newRuleField: RuleField = .subject
+    @State private var newRuleOp: RuleOperator = .contains
+    @State private var newActionKind: RuleActionKind = .addLabel
     @State private var newLabelName = "重点"
 
     var body: some View {
@@ -526,12 +694,15 @@ struct RulesWorkspaceView: View {
                         .buttonStyle(.bordered)
 
                     Button("对历史邮件补跑规则") {
-                        if let first = rulesVM.rules.first {
-                            Task { await rulesVM.triggerBackfill(ruleId: first.id, dryRun: false) }
+                        Task {
+                            for rule in rulesVM.rules where rule.enabled {
+                                await rulesVM.triggerBackfill(ruleId: rule.id, dryRun: false)
+                            }
+                            await onBackfillApplied()
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(rulesVM.rules.isEmpty || rulesVM.isBackfilling)
+                    .disabled(rulesVM.rules.filter(\.enabled).isEmpty || rulesVM.isBackfilling)
                 }
 
                 if rulesVM.isBackfilling {
@@ -565,23 +736,60 @@ struct RulesWorkspaceView: View {
                     .font(.headline)
                 TextField("规则名称", text: $newRuleName)
                     .textFieldStyle(.roundedBorder)
-                TextField("匹配关键词（主题包含）", text: $newMatchValue)
+
+                Picker("匹配字段", selection: $newRuleField) {
+                    Text("主题").tag(RuleField.subject)
+                    Text("发件人").tag(RuleField.fromAddress)
+                    Text("发件域名").tag(RuleField.fromDomain)
+                    Text("正文").tag(RuleField.bodyText)
+                    Text("智能分类 (otp/bill/logistics)").tag(RuleField.category)
+                    Text("包含附件").tag(RuleField.hasAttachment)
+                }
+
+                Picker("匹配方式", selection: $newRuleOp) {
+                    Text("包含").tag(RuleOperator.contains)
+                    Text("等于").tag(RuleOperator.equals)
+                    Text("正则").tag(RuleOperator.matchesRegex)
+                    Text("为真 (是)").tag(RuleOperator.isTrue)
+                }
+
+                TextField("匹配值", text: $newMatchValue)
                     .textFieldStyle(.roundedBorder)
-                TextField("添加标签", text: $newLabelName)
-                    .textFieldStyle(.roundedBorder)
+
+                Picker("执行动作", selection: $newActionKind) {
+                    ForEach(RuleActionKind.allCases, id: \.self) { kind in
+                        Text(kind.rawValue).tag(kind)
+                    }
+                }
+
+                if newActionKind == .addLabel {
+                    TextField("标签名", text: $newLabelName)
+                        .textFieldStyle(.roundedBorder)
+                }
+
                 HStack {
                     Spacer()
                     Button("取消") { showCreateSheet = false }
                     Button("保存规则") {
                         let condition = RuleConditionGroup(
                             op: .and,
-                            predicates: [RulePredicate(field: newRuleField, operatorKind: .contains, value: newMatchValue)]
+                            predicates: [RulePredicate(field: newRuleField, operatorKind: newRuleOp, value: newMatchValue)]
                         )
+                        let action: RuleAction = {
+                            switch newActionKind {
+                            case .addLabel: return .addLabel(label: newLabelName.isEmpty ? "重点" : newLabelName)
+                            case .markRead: return .markRead
+                            case .star: return .star
+                            case .archive: return .moveToFolder(folderRole: .archive, folderName: "Archive")
+                            case .skipNotification: return .skipNotification
+                            case .markSpam: return .markSpam
+                            }
+                        }()
                         Task {
                             await rulesVM.createRule(
                                 name: newRuleName.isEmpty ? "自定义规则" : newRuleName,
                                 condition: condition,
-                                actions: [.addLabel(label: newLabelName)]
+                                actions: [action]
                             )
                             newRuleName = ""
                             newMatchValue = ""
@@ -592,7 +800,7 @@ struct RulesWorkspaceView: View {
                 }
             }
             .padding(20)
-            .frame(width: 400)
+            .frame(width: 440)
         }
     }
 }
@@ -655,7 +863,7 @@ private struct RuleCardView: View {
 
     private var conditionSummary: String {
         if let first = rule.condition.predicates.first {
-            return "\(first.value)"
+            return first.value.isEmpty ? "条件匹配" : first.value
         }
         return "\(rule.condition.op.rawValue.uppercased()) 组合条件"
     }

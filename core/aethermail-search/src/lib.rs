@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use aethermail_types::{
-    CoreError, CoreResult, MessageCategory, MessageDetail, MessageSummary, ParsedSearchQuery,
-    QueryNode, SearchEngine, SearchFilter, SearchHit, SearchRequest, SearchResponse,
+    CoreError, CoreResult, ExtractionData, MessageCategory, MessageDetail, MessageSummary,
+    ParsedSearchQuery, QueryNode, SearchEngine, SearchFilter, SearchHit, SearchRequest,
+    SearchResponse,
 };
 use tantivy::collector::{Count, TopDocs};
 use tantivy::directory::MmapDirectory;
@@ -546,11 +547,56 @@ fn build_document(fields: SchemaFields, msg: &MessageDetail) -> CoreResult<Tanti
     }
     let to_text = to_parts.join(" ");
 
-    let body_text = msg
-        .text_body
+    let base_body = if let Some(text) = msg.text_body.as_deref().filter(|b| !b.trim().is_empty()) {
+        text.to_string()
+    } else if let Some(html) = msg
+        .sanitized_html_body
         .as_deref()
-        .filter(|b| !b.is_empty())
-        .unwrap_or(&s.snippet);
+        .or(msg.html_body.as_deref())
+        .filter(|h| !h.trim().is_empty())
+    {
+        strip_html_for_search(html)
+    } else {
+        s.snippet.clone()
+    };
+
+    let mut extra_terms: Vec<String> = Vec::new();
+    for att in &msg.attachments {
+        if !att.filename.trim().is_empty() {
+            extra_terms.push(att.filename.clone());
+        }
+    }
+    if let Some(ext) = &msg.extraction {
+        match &ext.data {
+            ExtractionData::Otp(otp) => {
+                extra_terms.push(otp.code.clone());
+                if let Some(svc) = &otp.service_name {
+                    extra_terms.push(svc.clone());
+                }
+            }
+            ExtractionData::Bill(bill) => {
+                extra_terms.push(bill.amount.clone());
+                if let Some(m) = &bill.merchant {
+                    extra_terms.push(m.clone());
+                }
+                if let Some(inv) = &bill.invoice_number {
+                    extra_terms.push(inv.clone());
+                }
+            }
+            ExtractionData::Logistics(log) => {
+                extra_terms.push(log.tracking_number.clone());
+                if let Some(c) = &log.carrier {
+                    extra_terms.push(c.clone());
+                }
+            }
+        }
+    }
+
+    let body_text = if extra_terms.is_empty() {
+        base_body
+    } else {
+        format!("{base_body}\n{}", extra_terms.join(" "))
+    };
 
     let mut doc = TantivyDocument::default();
     doc.add_text(fields.message_id, &s.id);
@@ -563,9 +609,66 @@ fn build_document(fields: SchemaFields, msg: &MessageDetail) -> CoreResult<Tanti
     doc.add_text(fields.subject, &s.subject);
     doc.add_text(fields.from_text, &from_text);
     doc.add_text(fields.to_text, &to_text);
-    doc.add_text(fields.body_text, body_text);
+    doc.add_text(fields.body_text, &body_text);
     doc.add_text(fields.summary_json, &summary_json);
     Ok(doc)
+}
+
+/// Strips HTML tags, `<style>`/`<script>` blocks, and common entities into clean searchable text.
+fn strip_html_for_search(html: &str) -> String {
+    let mut out = String::with_capacity(html.len() / 2);
+    let bytes = html.as_bytes();
+    let lower = html.to_ascii_lowercase();
+    let mut i = 0usize;
+    let mut last_space = true;
+
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let rest_lower = &lower[i..];
+            if rest_lower.starts_with("<style") {
+                if let Some(end_rel) = rest_lower.find("</style>") {
+                    i += end_rel + "</style>".len();
+                    continue;
+                }
+            } else if rest_lower.starts_with("<script") {
+                if let Some(end_rel) = rest_lower.find("</script>") {
+                    i += end_rel + "</script>".len();
+                    continue;
+                }
+            }
+            if let Some(gt_rel) = html[i..].find('>') {
+                i += gt_rel + 1;
+                if !last_space {
+                    out.push(' ');
+                    last_space = true;
+                }
+                continue;
+            }
+        }
+        if let Some(ch) = html[i..].chars().next() {
+            if ch.is_whitespace() {
+                if !last_space {
+                    out.push(' ');
+                    last_space = true;
+                }
+            } else {
+                out.push(ch);
+                last_space = false;
+            }
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .trim()
+        .to_string()
 }
 
 fn weighted_multi_field_term_query(f: SchemaFields, token: &str) -> Box<dyn Query> {

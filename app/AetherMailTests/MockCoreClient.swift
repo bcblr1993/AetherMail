@@ -240,6 +240,17 @@ actor MockCoreClient: CoreClientProtocol {
                 totalCount: 10,
                 uidValidity: 1,
                 syncCursor: nil
+            ),
+            Folder(
+                id: "trash-\(accountId)",
+                accountId: accountId,
+                remoteId: "TRASH",
+                name: "Trash",
+                role: .trash,
+                unreadCount: 0,
+                totalCount: 0,
+                uidValidity: 1,
+                syncCursor: nil
             )
         ]
     }
@@ -274,8 +285,12 @@ actor MockCoreClient: CoreClientProtocol {
                     messages[idx].isRead = read
                 case let .markStarred(starred):
                     messages[idx].isStarred = starred
-                case .moveToFolder:
-                    messages.remove(at: idx)
+                case let .moveToFolder(folderId):
+                    if folderId == "trash" {
+                        messages[idx].folderId = "trash-\(messages[idx].accountId)"
+                    } else {
+                        messages.remove(at: idx)
+                    }
                 default:
                     break
                 }

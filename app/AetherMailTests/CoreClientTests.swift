@@ -247,4 +247,19 @@ final class CoreClientTests: XCTestCase {
         let accountsAfterDelete = try await client.listAccounts()
         XCTAssertTrue(accountsAfterDelete.isEmpty)
     }
+
+    func testOAuthLoopbackServerCapturesAuthorizationCodeAndState() async throws {
+        let server = try await OAuthLoopbackServer()
+        let waitTask = Task {
+            try await server.waitForCallback(timeoutSeconds: 5)
+        }
+        let callbackURL = URL(string: "\(server.redirectURI)?code=pkce-auth-code-99&state=st-xyz")!
+        let (_, response) = try await URLSession.shared.data(from: callbackURL)
+        let http = try XCTUnwrap(response as? HTTPURLResponse)
+        XCTAssertEqual(http.statusCode, 200)
+
+        let res = try await waitTask.value
+        XCTAssertEqual(res.code, "pkce-auth-code-99")
+        XCTAssertEqual(res.state, "st-xyz")
+    }
 }

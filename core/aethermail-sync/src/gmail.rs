@@ -84,6 +84,7 @@ struct GmailMessageDetail {
 #[serde(rename_all = "camelCase")]
 struct GmailPayload {
     mime_type: Option<String>,
+    filename: Option<String>,
     #[serde(default)]
     headers: Vec<GmailHeader>,
     body: Option<GmailBody>,
@@ -156,6 +157,17 @@ fn emit(tx: Option<&mpsc::UnboundedSender<CoreEvent>>, ev: CoreEvent) {
     }
 }
 
+fn payload_has_attachments(payload: &GmailPayload) -> bool {
+    if payload
+        .filename
+        .as_deref()
+        .is_some_and(|f| !f.trim().is_empty())
+    {
+        return true;
+    }
+    payload.parts.iter().any(payload_has_attachments)
+}
+
 fn extract_gmail_bodies(payload: &GmailPayload, text_out: &mut Option<String>, html_out: &mut Option<String>) {
     let mime = payload.mime_type.as_deref().unwrap_or("");
     if let Some(data) = payload.body.as_ref().and_then(|b| b.data.as_deref()) {
@@ -183,8 +195,10 @@ fn convert_gmail_message(detail: GmailMessageDetail) -> FetchedMessage {
     let mut cc = Vec::new();
     let mut text_body = None;
     let mut html_body = None;
+    let mut has_attachments = false;
 
     if let Some(payload) = &detail.payload {
+        has_attachments = payload_has_attachments(payload);
         for hdr in &payload.headers {
             if hdr.name.eq_ignore_ascii_case("subject") {
                 subject = hdr.value.clone();
@@ -244,7 +258,7 @@ fn convert_gmail_message(detail: GmailMessageDetail) -> FetchedMessage {
         sent_at: Some(received_at),
         is_read,
         is_starred,
-        has_attachments: false,
+        has_attachments,
         labels: detail.label_ids,
         text_body,
         html_body,
@@ -473,12 +487,19 @@ pub async fn mutate_gmail(
     Ok(())
 }
 
+fn encode_rfc2047_if_needed(value: &str) -> String {
+    if value.is_ascii() {
+        return value.to_string();
+    }
+    format!("=?UTF-8?B?{}?=", STANDARD.encode(value.as_bytes()))
+}
+
 pub fn build_raw_rfc822(from_email: &str, msg: &ComposeMessage) -> Vec<u8> {
     let to_hdr = msg
         .to
         .iter()
         .map(|a| match &a.name {
-            Some(n) => format!("\"{n}\" <{}>", a.address),
+            Some(n) => format!("\"{}\" <{}>", encode_rfc2047_if_needed(n), a.address),
             None => a.address.clone(),
         })
         .collect::<Vec<_>>()
@@ -497,7 +518,7 @@ pub fn build_raw_rfc822(from_email: &str, msg: &ComposeMessage) -> Vec<u8> {
             .join(", ");
         raw.push_str(&format!("Cc: {cc_hdr}\r\n"));
     }
-    raw.push_str(&format!("Subject: {}\r\n", msg.subject));
+    raw.push_str(&format!("Subject: {}\r\n", encode_rfc2047_if_needed(&msg.subject)));
     raw.push_str(&format!("Date: {}\r\n", date_hdr.to_rfc2822()));
     if let Some(reply_to) = &msg.in_reply_to {
         raw.push_str(&format!("In-Reply-To: {reply_to}\r\n"));
@@ -523,15 +544,16 @@ pub fn build_raw_rfc822(from_email: &str, msg: &ComposeMessage) -> Vec<u8> {
         raw.push_str(body_text);
         raw.push_str("\r\n");
         for att in &msg.attachments {
+            let encoded_name = encode_rfc2047_if_needed(&att.filename);
             raw.push_str(&format!("--{boundary}\r\n"));
             raw.push_str(&format!(
                 "Content-Type: {}; name=\"{}\"\r\n",
-                att.content_type, att.filename
+                att.content_type, encoded_name
             ));
             raw.push_str("Content-Transfer-Encoding: base64\r\n");
             raw.push_str(&format!(
                 "Content-Disposition: attachment; filename=\"{}\"\r\n\r\n",
-                att.filename
+                encoded_name
             ));
             raw.push_str(&att.data_base64);
             raw.push_str("\r\n");

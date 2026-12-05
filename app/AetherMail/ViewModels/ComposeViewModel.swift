@@ -43,6 +43,31 @@ public actor InMemoryDraftStorage: DraftStorageProtocol {
     public func clearDraft() async { stored = nil }
 }
 
+public actor FileDraftStorage: DraftStorageProtocol {
+    private let fileURL: URL
+
+    public init(fileURL: URL) {
+        self.fileURL = fileURL
+    }
+
+    public func saveDraft(_ draft: ComposeDraft) async {
+        let dir = fileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let data = try? CoreJSON.makeEncoder().encode(draft) {
+            try? data.write(to: fileURL, options: .atomic)
+        }
+    }
+
+    public func loadDraft() async -> ComposeDraft? {
+        guard let data = try? Data(contentsOf: fileURL) else { return nil }
+        return try? CoreJSON.makeDecoder().decode(ComposeDraft.self, from: data)
+    }
+
+    public func clearDraft() async {
+        try? FileManager.default.removeItem(at: fileURL)
+    }
+}
+
 @MainActor
 @Observable
 public final class ComposeViewModel {
@@ -114,6 +139,20 @@ public final class ComposeViewModel {
         references = original.summary.messageIdHeader.map { [$0] } ?? []
         let bodySource = original.textBody ?? original.summary.snippet
         bodyText = "\n\n---\nOn \(original.summary.receivedAt.formatted()), \(original.summary.from.address) wrote:\n\(bodySource)"
+    }
+
+    public func openReplyAll(to original: MessageDetail, accounts: [AccountConfig]) {
+        openReply(to: original, accounts: accounts)
+        let ownAddresses = Set(accounts.map { $0.email.lowercased() })
+        let extra = (original.summary.to + original.cc)
+            .map(\.address)
+            .filter { addr in
+                let lower = addr.lowercased()
+                return lower != original.summary.from.address.lowercased() && !ownAddresses.contains(lower)
+            }
+        var seen = Set<String>()
+        let unique = extra.filter { seen.insert($0.lowercased()).inserted }
+        ccText = unique.joined(separator: ", ")
     }
 
     public func openForward(original: MessageDetail, accounts: [AccountConfig]) {

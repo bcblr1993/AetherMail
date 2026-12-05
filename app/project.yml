@@ -24,8 +24,14 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.aethermail.app
+        MARKETING_VERSION: "1.1.0"
+        CURRENT_PROJECT_VERSION: "2"
         INFOPLIST_KEY_CFBundleDisplayName: AetherMail
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
+        INFOPLIST_KEY_AetherMailUpdateFeedURL: "https://github.com/bcblr1993/AetherMail/releases/latest/download/appcast.json"
+        INFOPLIST_KEY_AetherMailGitHubReleasesURL: "https://api.github.com/repos/bcblr1993/AetherMail/releases/latest"
+        INFOPLIST_KEY_AetherMailExpectedTeamID: "5984KQD4D7"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: YES
         ENABLE_HARDENED_RUNTIME: YES
         CODE_SIGN_STYLE: Automatic

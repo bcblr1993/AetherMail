@@ -106,4 +106,21 @@ final class HTMLSanitizerAndKeychainTests: XCTestCase {
         try store.deleteCredential(accountId: passwordAccount)
         XCTAssertNil(try store.loadPassword(accountId: passwordAccount))
     }
+
+    func testInlineCIDAttachmentReplacement() {
+        let sanitizer = HTMLSanitizer()
+        let html = #"<p>Logo: <img src="cid:logo-header@aethermail" alt="logo"/></p>"#
+        let resolved = sanitizer.resolveInlineCIDs(
+            in: html,
+            attachments: [
+                InlineAttachmentPayload(
+                    contentId: "<logo-header@aethermail>",
+                    contentType: "image/png",
+                    dataBase64: "iVBORw0KGgo="
+                )
+            ]
+        )
+        XCTAssertTrue(resolved.contains(#"src="data:image/png;base64,iVBORw0KGgo=""#))
+        XCTAssertFalse(resolved.contains("cid:logo-header"))
+    }
 }

@@ -363,7 +363,10 @@ public actor DemoCoreClient: CoreClientProtocol {
 
     public func listFolders(accountId: String) async throws -> [Folder] {
         [
-            Folder(id: "inbox-\(accountId)", accountId: accountId, remoteId: "INBOX", name: "Inbox", role: .inbox, unreadCount: 2, totalCount: 6, uidValidity: 1, syncCursor: nil)
+            Folder(id: "inbox-\(accountId)", accountId: accountId, remoteId: "INBOX", name: "Inbox", role: .inbox, unreadCount: 2, totalCount: 6, uidValidity: 1, syncCursor: nil),
+            Folder(id: "sent-\(accountId)", accountId: accountId, remoteId: "SENT", name: "已发送", role: .sent, unreadCount: 0, totalCount: 0, uidValidity: 1, syncCursor: nil),
+            Folder(id: "archive-\(accountId)", accountId: accountId, remoteId: "ARCHIVE", name: "已归档", role: .archive, unreadCount: 0, totalCount: 0, uidValidity: 1, syncCursor: nil),
+            Folder(id: "trash-\(accountId)", accountId: accountId, remoteId: "TRASH", name: "废纸篓", role: .trash, unreadCount: 0, totalCount: 0, uidValidity: 1, syncCursor: nil)
         ]
     }
 
@@ -391,13 +394,29 @@ public actor DemoCoreClient: CoreClientProtocol {
 
     public func mutateMessages(messageIds: [String], mutation: MessageMutation) async throws {
         for id in messageIds {
-            if let idx = messages.firstIndex(where: { $0.id == id }) {
-                switch mutation {
-                case let .markRead(read): messages[idx].isRead = read
-                case let .markStarred(starred): messages[idx].isStarred = starred
-                case .moveToFolder: messages.remove(at: idx)
-                default: break
+            guard let idx = messages.firstIndex(where: { $0.id == id }) else { continue }
+            let accId = messages[idx].accountId
+            switch mutation {
+            case let .markRead(read):
+                messages[idx].isRead = read
+            case let .markStarred(starred):
+                messages[idx].isStarred = starred
+            case let .moveToFolder(folderId):
+                if folderId == "archive" {
+                    messages[idx].folderId = "archive-\(accId)"
+                } else if folderId == "trash" {
+                    messages[idx].folderId = "trash-\(accId)"
+                } else {
+                    messages[idx].folderId = folderId
                 }
+            case let .delete(permanent):
+                if permanent {
+                    messages.remove(at: idx)
+                } else {
+                    messages[idx].folderId = "trash-\(accId)"
+                }
+            default:
+                break
             }
         }
     }
@@ -407,7 +426,7 @@ public actor DemoCoreClient: CoreClientProtocol {
     }
 
     public func archiveMessages(messageIds: [String], archiveFolderId: String?) async throws {
-        messages.removeAll { messageIds.contains($0.id) }
+        try await mutateMessages(messageIds: messageIds, mutation: .moveToFolder(folderId: archiveFolderId ?? "archive"))
     }
 
     public func getAttachmentBytes(attachmentId: String) async throws -> AttachmentBytesResult {
@@ -470,7 +489,25 @@ public actor DemoCoreClient: CoreClientProtocol {
     public func syncAccount(accountId: String, credentials: CredentialPayload, fullSync: Bool) async throws {}
 
     public func sendMessage(_ message: ComposeMessage, credentials: CredentialPayload, localRef: String) async throws {
-        eventQueue.append(.sendCompleted(accountId: message.accountId, remoteId: nil, localRef: localRef))
+        let fromAddr = accounts.first(where: { $0.id == message.accountId })?.email ?? "me@aethermail.local"
+        let sentId = "sent-\(localRef)"
+        let summary = MessageSummary(
+            id: sentId,
+            accountId: message.accountId,
+            folderId: "sent-\(message.accountId)",
+            subject: message.subject,
+            from: EmailAddress(name: "我", address: fromAddr),
+            to: message.to,
+            snippet: String((message.textBody ?? "").prefix(140)),
+            receivedAt: Date(),
+            isRead: true,
+            isStarred: false,
+            hasAttachments: !message.attachments.isEmpty,
+            category: .normal
+        )
+        messages.insert(summary, at: 0)
+        eventQueue.append(.messagesChanged(accountId: message.accountId, folderId: summary.folderId, messageIds: [sentId]))
+        eventQueue.append(.sendCompleted(accountId: message.accountId, remoteId: sentId, localRef: localRef))
     }
 
     public func beginOAuth2Pkce(provider: ProviderKind, clientId: String, redirectUri: String, authUrlOverride: String?) async throws -> OAuth2BeginResult {

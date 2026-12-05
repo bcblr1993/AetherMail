@@ -215,6 +215,7 @@ impl CoreRuntime {
                 ));
                 match send_res {
                     Ok(remote_id) => {
+                        let _ = self.persist_sent_message(&account, &message, remote_id.as_deref(), &local_ref);
                         self.push_event(CoreEvent::SendCompleted {
                             account_id: account.id,
                             remote_id,
@@ -375,6 +376,19 @@ impl CoreRuntime {
                     MessageMutation::MoveToFolder { folder_id }
                 }
             }
+            MessageMutation::MoveToFolder { folder_id } if folder_id == "trash" => {
+                if self.storage.get_folder("trash").is_ok() {
+                    MessageMutation::MoveToFolder { folder_id }
+                } else if let Some(acc_id) = account_id_hint.as_deref() {
+                    let trash_folder =
+                        self.ensure_role_folder(acc_id, FolderRole::Trash, "TRASH", "Trash")?;
+                    MessageMutation::MoveToFolder {
+                        folder_id: trash_folder.id,
+                    }
+                } else {
+                    MessageMutation::MoveToFolder { folder_id }
+                }
+            }
             other => other,
         };
 
@@ -458,7 +472,7 @@ impl CoreRuntime {
         };
 
         let phase = if full_sync || cursor.is_none() {
-            SyncPhase::HeadersFast
+            SyncPhase::BodiesBackfill
         } else {
             SyncPhase::Incremental
         };
@@ -466,6 +480,11 @@ impl CoreRuntime {
         let options = SyncOptions {
             cursor,
             phase,
+            batch_limit: if full_sync || matches!(phase, SyncPhase::BodiesBackfill) {
+                Some(100)
+            } else {
+                None
+            },
             ..SyncOptions::default()
         };
 
@@ -800,6 +819,105 @@ impl CoreRuntime {
         }
 
         Ok(detail)
+    }
+
+    fn persist_sent_message(
+        &self,
+        account: &AccountConfig,
+        compose: &aethermail_types::ComposeMessage,
+        remote_id: Option<&str>,
+        local_ref: &str,
+    ) -> CoreResult<()> {
+        let sent_folder = self.ensure_role_folder(&account.id, FolderRole::Sent, "SENT", "已发送")?;
+        let rid = remote_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(local_ref)
+            .to_string();
+        let message_id = format!("{}::sent::{}", account.id, rid);
+        let now = Utc::now();
+
+        let raw = aethermail_sync::gmail::build_raw_rfc822(&account.email, compose);
+        let raw_hash = self.storage.store_blob(&raw)?;
+
+        let mut attachments = Vec::with_capacity(compose.attachments.len());
+        for (idx, att) in compose.attachments.iter().enumerate() {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&att.data_base64)
+                .unwrap_or_default();
+            let hash = self.storage.store_blob(&bytes)?;
+            attachments.push(AttachmentMeta {
+                id: format!("{message_id}::att::{idx}"),
+                message_id: message_id.clone(),
+                filename: att.filename.clone(),
+                content_type: att.content_type.clone(),
+                size_bytes: bytes.len() as u64,
+                content_id: None,
+                is_inline: false,
+                blake3_hash: hash,
+            });
+        }
+
+        let snippet_src = compose
+            .text_body
+            .as_deref()
+            .or(compose.html_body.as_deref())
+            .unwrap_or("");
+        let snippet: String = snippet_src
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(160)
+            .collect();
+
+        let detail = MessageDetail {
+            summary: MessageSummary {
+                id: message_id.clone(),
+                account_id: account.id.clone(),
+                folder_id: sent_folder.id.clone(),
+                thread_id: None,
+                remote_id: rid,
+                uid: None,
+                message_id_header: None,
+                subject: compose.subject.clone(),
+                from: aethermail_types::EmailAddress {
+                    name: account.display_name.clone(),
+                    address: account.email.clone(),
+                },
+                to: compose.to.clone(),
+                snippet,
+                received_at: now,
+                sent_at: Some(now),
+                is_read: true,
+                is_starred: false,
+                has_attachments: !attachments.is_empty(),
+                category: MessageCategory::Normal,
+                labels: vec!["SENT".to_string()],
+                tracking_pixels_stripped: 0,
+            },
+            cc: compose.cc.clone(),
+            bcc: compose.bcc.clone(),
+            reply_to: Vec::new(),
+            text_body: compose.text_body.clone(),
+            html_body: compose.html_body.clone(),
+            sanitized_html_body: compose.html_body.clone(),
+            raw_blake3_hash: raw_hash,
+            attachments,
+            extraction: None,
+            headers: Vec::new(),
+        };
+
+        self.storage.upsert_message(&detail)?;
+        if let Some(search) = &self.search {
+            search.index_message(&detail)?;
+            search.commit()?;
+        }
+        self.push_event(CoreEvent::MessagesChanged {
+            account_id: account.id.clone(),
+            folder_id: Some(sent_folder.id),
+            message_ids: vec![message_id],
+        });
+        Ok(())
     }
 }
 

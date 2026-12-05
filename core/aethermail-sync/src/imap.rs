@@ -3,13 +3,15 @@ use std::time::Duration;
 use aethermail_types::{
     AccountConfig, CoreError, CoreEvent, CoreResult, CredentialPayload, EmailAddress, Folder,
     FolderRole, MessageMutation, ProviderKind, ProviderPreset, ServerEndpoint, SyncOutcome,
-    SyncPhase,
+    SyncPhase, TlsMode,
 };
-use chrono::{Duration as ChronoDuration, Utc};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch};
 
-use crate::tls::{TransportStream, connect_transport};
+use crate::tls::{TransportStream, connect_transport, upgrade_tls};
 use crate::{FetchedMessage, RetryPolicy, SyncBatchOutcome, SyncOptions};
 
 struct ImapSession {
@@ -37,7 +39,28 @@ impl ImapSession {
         if !greeting.starts_with("* OK") && !greeting.starts_with("* PREAUTH") {
             return Err(CoreError::Sync(format!("unexpected IMAP greeting: {greeting}")));
         }
-        Ok(Self { reader, tag_seq: 0 })
+        let mut session = Self { reader, tag_seq: 0 };
+        if endpoint.tls == TlsMode::StartTls {
+            let resp = session.command("STARTTLS").await?;
+            if !resp.tagged_ok {
+                return Err(CoreError::Sync(format!(
+                    "IMAP STARTTLS rejected: {}",
+                    resp.status_line
+                )));
+            }
+            let inner = session.reader.into_inner();
+            let tcp = match inner {
+                TransportStream::Plain(tcp) => tcp,
+                TransportStream::Tls(_) => {
+                    return Err(CoreError::Sync(
+                        "unexpected TLS stream before IMAP STARTTLS".into(),
+                    ));
+                }
+            };
+            let upgraded = upgrade_tls(tcp, &endpoint.host).await?;
+            session.reader = BufReader::new(upgraded);
+        }
+        Ok(session)
     }
 
     fn next_tag(&mut self) -> String {
@@ -138,6 +161,51 @@ fn emit(tx: Option<&mpsc::UnboundedSender<CoreEvent>>, ev: CoreEvent) {
     }
 }
 
+/// Decodes IMAP Modified UTF-7 (RFC 3501 §5.1.3) folder names such as `&V4NXPpCuTvY-`.
+pub fn decode_imap_mutf7(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'-') {
+                let end = i + 1 + rel_end;
+                if end == i + 1 {
+                    out.push('&');
+                } else {
+                    let b64_part: String = input[i + 1..end]
+                        .chars()
+                        .map(|c| if c == ',' { '/' } else { c })
+                        .collect();
+                    let padded = match b64_part.len() % 4 {
+                        2 => format!("{b64_part}=="),
+                        3 => format!("{b64_part}="),
+                        _ => b64_part,
+                    };
+                    if let Ok(raw) = STANDARD.decode(padded.as_bytes()) {
+                        let utf16: Vec<u16> = raw
+                            .chunks_exact(2)
+                            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                            .collect();
+                        out.push_str(&String::from_utf16_lossy(&utf16));
+                    } else {
+                        out.push_str(&input[i..=end]);
+                    }
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 fn map_imap_role(flags: &str, name: &str) -> FolderRole {
     let fl = flags.to_ascii_lowercase();
     let nl = name.to_ascii_lowercase();
@@ -147,12 +215,21 @@ fn map_imap_role(flags: &str, name: &str) -> FolderRole {
         FolderRole::Sent
     } else if fl.contains("\\drafts") || nl.contains("draft") || name.contains("草稿") {
         FolderRole::Drafts
-    } else if fl.contains("\\trash") || nl.contains("deleted") || nl.contains("trash") || name.contains("已删除") {
+    } else if fl.contains("\\trash")
+        || nl.contains("deleted")
+        || nl.contains("trash")
+        || name.contains("已删除")
+        || name.contains("废纸篓")
+    {
         FolderRole::Trash
     } else if fl.contains("\\junk") || nl.contains("junk") || nl.contains("spam") || name.contains("垃圾") {
         FolderRole::Spam
     } else if fl.contains("\\archive") || nl.contains("archive") || name.contains("归档") {
         FolderRole::Archive
+    } else if fl.contains("\\flagged") || nl.contains("starred") || name.contains("星标") {
+        FolderRole::Starred
+    } else if fl.contains("\\all") || nl.contains("all mail") {
+        FolderRole::AllMail
     } else {
         FolderRole::Custom
     }
@@ -168,7 +245,7 @@ fn parse_list_folders(account_id: &str, untagged: &[String]) -> Vec<Folder> {
             .find('(')
             .and_then(|s| line[s..].find(')').map(|e| &line[s + 1..s + e]))
             .unwrap_or("");
-        let name = if let Some(last_quote) = line.rfind('"') {
+        let raw_name = if let Some(last_quote) = line.rfind('"') {
             if let Some(prev_quote) = line[..last_quote].rfind('"') {
                 line[prev_quote + 1..last_quote].to_string()
             } else {
@@ -177,15 +254,16 @@ fn parse_list_folders(account_id: &str, untagged: &[String]) -> Vec<Folder> {
         } else {
             line.split_whitespace().last().unwrap_or("").to_string()
         };
-        if name.is_empty() {
+        if raw_name.is_empty() {
             continue;
         }
+        let decoded_name = decode_imap_mutf7(&raw_name);
         folders.push(Folder {
-            id: format!("{account_id}:{name}"),
+            id: format!("{account_id}:{raw_name}"),
             account_id: account_id.to_string(),
-            role: map_imap_role(flags, &name),
-            remote_id: name.clone(),
-            name,
+            role: map_imap_role(flags, &decoded_name),
+            remote_id: raw_name,
+            name: decoded_name,
             unread_count: 0,
             total_count: 0,
             uid_validity: None,
@@ -232,9 +310,55 @@ fn quick_header_value(raw: &[u8], header_name: &str) -> String {
     String::new()
 }
 
-fn build_fetched_from_raw(uid: u32, folder: &str, raw: Vec<u8>, is_read: bool) -> FetchedMessage {
+fn parse_internaldate_from_fetch(line: &str) -> Option<DateTime<Utc>> {
+    let upper = line.to_ascii_uppercase();
+    let idx = upper.find("INTERNALDATE \"")?;
+    let rest = &line[idx + "INTERNALDATE \"".len()..];
+    let end = rest.find('"')?;
+    let raw_date = rest[..end].trim();
+    DateTime::parse_from_str(raw_date, "%d-%b-%Y %H:%M:%S %z")
+        .or_else(|_| DateTime::parse_from_str(raw_date, "%e-%b-%Y %H:%M:%S %z"))
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn parse_address_pair(raw: &str) -> EmailAddress {
+    let trimmed = raw.trim();
+    if let (Some(lt), Some(gt)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
+        if lt < gt {
+            let name = trimmed[..lt].trim().trim_matches('"').trim();
+            return EmailAddress {
+                name: if name.is_empty() {
+                    None
+                } else {
+                    Some(name.to_string())
+                },
+                address: trimmed[lt + 1..gt].trim().to_string(),
+            };
+        }
+    }
+    EmailAddress {
+        name: None,
+        address: trimmed.to_string(),
+    }
+}
+
+fn build_fetched_from_raw(
+    uid: u32,
+    folder: &str,
+    raw: Vec<u8>,
+    is_read: bool,
+    is_starred: bool,
+    internal_date: Option<DateTime<Utc>>,
+) -> FetchedMessage {
     let subject = quick_header_value(&raw, "Subject");
     let from_raw = quick_header_value(&raw, "From");
+    let date_hdr = quick_header_value(&raw, "Date");
+    let parsed_date = DateTime::parse_from_rfc2822(date_hdr.trim())
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc));
+    let received_at = internal_date.or(parsed_date).unwrap_or_else(Utc::now);
+
     let snippet = String::from_utf8_lossy(&raw)
         .split("\r\n\r\n")
         .nth(1)
@@ -249,17 +373,14 @@ fn build_fetched_from_raw(uid: u32, folder: &str, raw: Vec<u8>, is_read: bool) -
         folder_remote_id: folder.to_string(),
         uid: Some(uid),
         subject,
-        from: EmailAddress {
-            name: None,
-            address: from_raw,
-        },
+        from: parse_address_pair(&from_raw),
         to: Vec::new(),
         cc: Vec::new(),
         snippet,
-        received_at: Utc::now(),
-        sent_at: None,
+        received_at,
+        sent_at: parsed_date.or(Some(received_at)),
         is_read,
-        is_starred: false,
+        is_starred,
         has_attachments: false,
         labels: Vec::new(),
         text_body: None,
@@ -391,19 +512,35 @@ async fn sync_imap_inner(
         )));
     }
 
+    let uidnext_floor: Option<u32> = options
+        .cursor
+        .as_deref()
+        .and_then(|c| c.strip_prefix("uidnext:"))
+        .and_then(|s| s.parse::<u32>().ok());
+
     let search_cmd = match options.phase {
         SyncPhase::HeadersFast => {
             let since_date = Utc::now() - ChronoDuration::days(options.hot_window_days.max(1) as i64);
             format!("UID SEARCH SINCE {}", since_date.format("%d-%b-%Y"))
         }
-        SyncPhase::BodiesBackfill | SyncPhase::Incremental | SyncPhase::IdlePush => {
-            "UID SEARCH ALL".to_string()
+        SyncPhase::Incremental => {
+            if let Some(floor) = uidnext_floor {
+                format!("UID SEARCH UID {floor}:*")
+            } else {
+                "UID SEARCH ALL".to_string()
+            }
         }
+        SyncPhase::BodiesBackfill | SyncPhase::IdlePush => "UID SEARCH ALL".to_string(),
     };
 
     let search_resp =
         command_with_throttle_retry(&mut session, &search_cmd, &options.retry_policy).await?;
     let mut uids = parse_search_uids(&search_resp.untagged);
+    if let Some(floor) = uidnext_floor {
+        if options.phase == SyncPhase::Incremental {
+            uids.retain(|&uid| uid >= floor);
+        }
+    }
     if let Some(limit) = options.batch_limit {
         if uids.len() > limit as usize {
             uids = uids[uids.len() - limit as usize..].to_vec();
@@ -428,7 +565,16 @@ async fn sync_imap_inner(
         for (hdr_line, bytes) in fetch_resp.literals {
             let parsed_uid = extract_uid_from_fetch_header(&hdr_line).unwrap_or(*uid);
             let is_read = hdr_line.contains("\\Seen");
-            fetched_messages.push(build_fetched_from_raw(parsed_uid, "INBOX", bytes, is_read));
+            let is_starred = hdr_line.contains("\\Flagged");
+            let internal_date = parse_internaldate_from_fetch(&hdr_line);
+            fetched_messages.push(build_fetched_from_raw(
+                parsed_uid,
+                "INBOX",
+                bytes,
+                is_read,
+                is_starred,
+                internal_date,
+            ));
         }
     }
 
@@ -438,6 +584,13 @@ async fn sync_imap_inner(
     let max_uid = uids.iter().copied().max().unwrap_or(0);
     let next_cursor = match options.phase {
         SyncPhase::HeadersFast => Some(format!("backfill:min_uid={min_uid}")),
+        SyncPhase::Incremental => {
+            if let Some(floor) = uidnext_floor {
+                Some(format!("uidnext:{}", max_uid.saturating_add(1).max(floor)))
+            } else {
+                Some(format!("uidnext:{}", max_uid + 1))
+            }
+        }
         _ => Some(format!("uidnext:{}", max_uid + 1)),
     };
 

@@ -66,6 +66,32 @@ async fn send_line(reader: &mut BufReader<TransportStream>, line: &str) -> CoreR
     Ok(())
 }
 
+async fn perform_auth_login(
+    reader: &mut BufReader<TransportStream>,
+    username: &str,
+    secret: &str,
+) -> CoreResult<()> {
+    send_line(reader, "AUTH LOGIN").await?;
+    let (u_code, u_msg) = read_smtp_reply(reader).await?;
+    if u_code != 334 {
+        return Err(CoreError::Sync(format!("SMTP AUTH LOGIN challenge {u_code}: {u_msg}")));
+    }
+    send_line(reader, &STANDARD.encode(username.as_bytes())).await?;
+    let (p_code, p_msg) = read_smtp_reply(reader).await?;
+    if p_code != 334 {
+        return Err(CoreError::Sync(format!("SMTP AUTH LOGIN password prompt {p_code}: {p_msg}")));
+    }
+    send_line(reader, &STANDARD.encode(secret.as_bytes())).await?;
+    let (done_code, done_msg) = read_smtp_reply(reader).await?;
+    if done_code == 535 {
+        return Err(CoreError::Auth(format!("SMTP auth failed: {done_msg}")));
+    }
+    if done_code != 235 {
+        return Err(CoreError::Sync(format!("SMTP AUTH LOGIN failed {done_code}: {done_msg}")));
+    }
+    Ok(())
+}
+
 async fn send_smtp_once(
     endpoint: &ServerEndpoint,
     account: &AccountConfig,
@@ -114,16 +140,29 @@ async fn send_smtp_once(
     } else {
         user
     };
-    let auth_plain = STANDARD.encode(format!("\0{effective_user}\0{secret}").as_bytes());
-    send_line(&mut reader, &format!("AUTH PLAIN {auth_plain}")).await?;
-    let (auth_code, auth_msg) = read_smtp_reply(&mut reader).await?;
-    if auth_code == 535 {
-        return Err(CoreError::Auth(format!("SMTP auth failed: {auth_msg}")));
-    }
-    if auth_code != 235 {
-        return Err(CoreError::Sync(format!(
-            "SMTP AUTH failed {auth_code}: {auth_msg}"
-        )));
+
+    let ehlo_upper = ehlo_resp.to_ascii_uppercase();
+    let supports_plain = ehlo_upper.contains("PLAIN");
+    let supports_login = ehlo_upper.contains("LOGIN");
+
+    if supports_plain || !supports_login {
+        let auth_plain = STANDARD.encode(format!("\0{effective_user}\0{secret}").as_bytes());
+        send_line(&mut reader, &format!("AUTH PLAIN {auth_plain}")).await?;
+        let (auth_code, auth_msg) = read_smtp_reply(&mut reader).await?;
+        if auth_code == 535 {
+            return Err(CoreError::Auth(format!("SMTP auth failed: {auth_msg}")));
+        }
+        if auth_code == 235 {
+            // authenticated
+        } else if supports_login && matches!(auth_code, 500 | 502 | 504) {
+            perform_auth_login(&mut reader, effective_user, secret).await?;
+        } else {
+            return Err(CoreError::Sync(format!(
+                "SMTP AUTH failed {auth_code}: {auth_msg}"
+            )));
+        }
+    } else {
+        perform_auth_login(&mut reader, effective_user, secret).await?;
     }
 
     send_line(&mut reader, &format!("MAIL FROM:<{}>", account.email)).await?;

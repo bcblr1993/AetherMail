@@ -129,4 +129,33 @@ final class InboxViewModelTests: XCTestCase {
         XCTAssertEqual(vm.extractionsByMessageId["m-live-otp"]?.kind, .otp)
         XCTAssertEqual(vm.messages.first?.id, "m-live-otp")
     }
+
+    func testToggleReadAndSentFolderAndArchiveExclusion() async {
+        let mock = MockCoreClient()
+        let vm = InboxViewModel(coreClient: mock)
+        await vm.loadInitial()
+
+        await vm.selectMessage(id: "m1")
+        XCTAssertTrue(vm.messages.first(where: { $0.id == "m1" })?.isRead == true)
+        await vm.toggleReadSelected()
+        XCTAssertTrue(vm.messages.first(where: { $0.id == "m1" })?.isRead == false)
+
+        // Move m1 to Trash and verify it leaves Unified and appears in .trash
+        await vm.moveSelectedToTrash()
+        XCTAssertFalse(vm.filteredMessages.contains(where: { $0.id == "m1" }))
+        await vm.selectView(.trash)
+        XCTAssertTrue(vm.filteredMessages.contains(where: { $0.id == "m1" }))
+
+        // Send a message and verify ReplyAll excludes own account
+        await vm.selectView(.unified)
+        let composeVM = ComposeViewModel(coreClient: mock)
+        let detail = try? await mock.getMessage(messageId: "m2")
+        if let detail {
+            composeVM.openReplyAll(to: detail, accounts: vm.accounts)
+            XCTAssertEqual(composeVM.toText, "ccsvc@message.cmbchina.com")
+            XCTAssertFalse(composeVM.ccText.contains("1029384@qq.com"))
+        } else {
+            XCTFail("Expected detail for m2")
+        }
+    }
 }
