@@ -40,6 +40,7 @@ public final class AppController {
     private var wakeObserver: NSObjectProtocol?
     private var wakeReconnectTask: Task<Void, Never>?
     private var hasCompletedInitialSync = false
+    private var hasBootstrapped = false
 
     public init(seedDemo: Bool = CommandLine.arguments.contains("--seed-demo")) {
         self.keychainStore = KeychainStore()
@@ -96,6 +97,8 @@ public final class AppController {
     }
 
     public func bootstrap() async {
+        guard !hasBootstrapped else { return }
+        hasBootstrapped = true
         NotificationService.shared.configureIfAvailable()
         NotificationService.shared.onOpenMessage = { [weak self] messageId in
             guard let self else { return }
@@ -192,7 +195,7 @@ public final class AppController {
             await inboxVM.loadInitial()
             inboxVM.toastMessage = "已同步 \(account.email)"
         } catch {
-            inboxVM.errorMessage = "\(account.email) 同步失败：\(error.localizedDescription)"
+            inboxVM.errorMessage = "\(account.email) 同步失败：\(FriendlyErrorTranslator.translate(error, provider: account.provider).summary)"
         }
     }
 
@@ -312,6 +315,9 @@ public final class AppController {
         if inboxVM.isBackfillPaused && !forceRestart { return }
         if forceRestart {
             inboxVM.isBackfillPaused = false
+            backfillTask?.cancel()
+            backfillTask = nil
+            inboxVM.isBackfillingHistory = false
         }
         guard backfillTask == nil else { return }
         let eligible = inboxVM.accounts.filter(\.syncEnabled)
@@ -451,19 +457,25 @@ public final class AppController {
             let updated = OAuthTokens(
                 accessToken: accessToken,
                 refreshToken: refreshToken ?? existing?.refreshToken,
-                expiresAt: expiresAt,
+                expiresAt: expiresAt ?? existing?.expiresAt,
                 scope: scope ?? existing?.scope
             )
             try? keychainStore.saveOAuthTokens(updated, accountId: accountId)
         }
 
         if case let .extractionDetected(messageId, extraction) = event,
-           case let .otp(otp) = extraction.data {
-            await NotificationService.shared.notifyOtpDetected(
-                code: otp.code,
-                serviceName: otp.serviceName,
-                messageId: messageId
-            )
+           case let .otp(otp) = extraction.data,
+           hasCompletedInitialSync,
+           !CommandLine.arguments.contains("--capture-ui") {
+            let matchingMsg = inboxVM.messages.first(where: { $0.id == messageId })
+            let isRecentUnread = matchingMsg.map { !$0.isRead && Date().timeIntervalSince($0.receivedAt) < 1800 } ?? true
+            if isRecentUnread {
+                await NotificationService.shared.notifyOtpDetected(
+                    code: otp.code,
+                    serviceName: otp.serviceName,
+                    messageId: messageId
+                )
+            }
         }
     }
 }
@@ -491,7 +503,12 @@ struct RootContentView: View {
                         onDeleteAccount: { acc in
                             Task {
                                 try? await controller.coreClient.stopIdleWatch(accountId: acc.id)
-                                await controller.inboxVM.deleteAccount(id: acc.id, keychainStore: controller.keychainStore)
+                                await controller.inboxVM.deleteAccount(
+                                    id: acc.id,
+                                    keychainStore: controller.keychainStore,
+                                    avatarService: controller.avatarService
+                                )
+                                NotificationService.shared.updateDockBadge(unreadCount: controller.inboxVM.unreadTotalCount)
                             }
                         },
                         onToggleBackfillPause: { controller.toggleBackfillPause() },
@@ -505,8 +522,34 @@ struct RootContentView: View {
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
-                        MailListPaneView(inboxVM: controller.inboxVM)
-                            .frame(minWidth: 300, idealWidth: 350, maxWidth: 440)
+                        MailListPaneView(
+                            inboxVM: controller.inboxVM,
+                            onReplyMessage: { msgId in
+                                Task {
+                                    await controller.inboxVM.selectMessage(id: msgId)
+                                    if let detail = controller.inboxVM.selectedMessageDetail {
+                                        controller.composeVM.openReply(to: detail, accounts: controller.inboxVM.accounts)
+                                    }
+                                }
+                            },
+                            onReplyAllMessage: { msgId in
+                                Task {
+                                    await controller.inboxVM.selectMessage(id: msgId)
+                                    if let detail = controller.inboxVM.selectedMessageDetail {
+                                        controller.composeVM.openReplyAll(to: detail, accounts: controller.inboxVM.accounts)
+                                    }
+                                }
+                            },
+                            onForwardMessage: { msgId in
+                                Task {
+                                    await controller.inboxVM.selectMessage(id: msgId)
+                                    if let detail = controller.inboxVM.selectedMessageDetail {
+                                        controller.composeVM.openForward(original: detail, accounts: controller.inboxVM.accounts)
+                                    }
+                                }
+                            }
+                        )
+                        .frame(minWidth: 300, idealWidth: 350, maxWidth: 440)
 
                         ReadingPaneView(
                             inboxVM: controller.inboxVM,
@@ -535,10 +578,7 @@ struct RootContentView: View {
                     searchVM: controller.searchVM,
                     accounts: controller.inboxVM.accounts
                 ) { messageId in
-                    if controller.inboxVM.selectedView == .rules {
-                        await controller.inboxVM.selectView(.unified)
-                    }
-                    await controller.inboxVM.selectMessage(id: messageId)
+                    await controller.inboxVM.jumpToMessage(id: messageId)
                 }
             }
 
@@ -577,7 +617,7 @@ struct RootContentView: View {
                 ZStack {
                     Color.black.opacity(0.45)
                         .ignoresSafeArea()
-                        .onTapGesture { controller.composeVM.isPresented = false }
+                        .onTapGesture { controller.composeVM.closeAndPreserveDraftIfNeeded() }
                     ComposeModalView(
                         composeVM: controller.composeVM,
                         keychainStore: controller.keychainStore
@@ -701,7 +741,9 @@ struct RootContentView: View {
                 .disabled(controller.inboxVM.isSyncing)
 
                 Button {
-                    controller.composeVM.open(accounts: controller.inboxVM.accounts)
+                    Task {
+                        await controller.composeVM.openRestoringDraft(accounts: controller.inboxVM.accounts)
+                    }
                 } label: {
                     Label("写邮件", systemImage: "square.and.pencil")
                 }
@@ -798,7 +840,7 @@ struct RootContentView: View {
                     return nil
                 }
                 if controller.composeVM.isPresented {
-                    controller.composeVM.isPresented = false
+                    controller.composeVM.closeAndPreserveDraftIfNeeded()
                     return nil
                 }
                 if controller.updater.isPresented {
@@ -811,16 +853,44 @@ struct RootContentView: View {
             if controller.searchVM.isPresented || controller.composeVM.isPresented || controller.showAddAccountModal || controller.updater.isPresented {
                 return event
             }
-            if let responder = NSApp.keyWindow?.firstResponder,
-               responder is NSTextView || responder is NSTextField {
-                return event
-            }
             if controller.inboxVM.selectedView == .rules {
                 return event
             }
 
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            guard flags.isEmpty else { return event }
+            let isTypingInText = (NSApp.keyWindow?.firstResponder).map { $0 is NSTextView || $0 is NSTextField } ?? false
+
+            if flags == .command {
+                let key = event.charactersIgnoringModifiers?.lowercased()
+                if key == "r", let detail = controller.inboxVM.selectedMessageDetail {
+                    controller.composeVM.openReply(to: detail, accounts: controller.inboxVM.accounts)
+                    return nil
+                }
+                if (event.keyCode == 51 || event.keyCode == 117), !isTypingInText {
+                    Task { await controller.inboxVM.moveSelectedToTrash() }
+                    return nil
+                }
+                return event
+            }
+            if flags == [.command, .shift] {
+                if event.charactersIgnoringModifiers?.lowercased() == "r",
+                   let detail = controller.inboxVM.selectedMessageDetail {
+                    controller.composeVM.openReplyAll(to: detail, accounts: controller.inboxVM.accounts)
+                    return nil
+                }
+                return event
+            }
+
+            guard !isTypingInText, flags.isEmpty else { return event }
+
+            if event.keyCode == 125 {
+                controller.inboxVM.moveSelectionNext()
+                return nil
+            }
+            if event.keyCode == 126 {
+                controller.inboxVM.moveSelectionPrevious()
+                return nil
+            }
 
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "j":
@@ -881,11 +951,11 @@ struct RootContentView: View {
         controller.showAddAccountModal = false
 
         controller.updater.state = .available(AppcastManifest(
-            version: "1.4.2",
-            build: 8,
+            version: "1.4.3",
+            build: 9,
             releaseDate: "2026-12-07T12:00:00Z",
-            notesMarkdown: "- 优化长邮件阅读流畅度\n- 增强 IMAP IDLE 多账号稳定性",
-            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v1.4.2/AetherMail-1.4.2-arm64.zip",
+            notesMarkdown: "- 修复全文档 HTML 邮件嵌套 CSS 高度锁定与滚轮死区\n- 修复跨目录分页统计、Cmd+R/Cmd+Delete 快捷键及更新器取消重试",
+            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v1.4.3/AetherMail-1.4.3-arm64.zip",
             sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             sizeBytes: 17_400_000,
             minMacos: "15.0"
@@ -894,6 +964,10 @@ struct RootContentView: View {
         try? await Task.sleep(nanoseconds: 500_000_000)
         captureMainWindow(to: outputDir.appendingPathComponent("shot_05_updater.png"))
         controller.updater.isPresented = false
+
+        await controller.inboxVM.selectMessage(id: "m7")
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        captureMainWindow(to: outputDir.appendingPathComponent("shot_06_long_mail.png"))
 
         try? await Task.sleep(nanoseconds: 200_000_000)
         NSApplication.shared.terminate(nil)
@@ -924,18 +998,25 @@ struct MenuBarHelperView: View {
     var body: some View {
         let unreadCount = controller.inboxVM.unreadTotalCount
         let latestOtp: OtpExtraction? = {
+            let activeIds = Set(controller.inboxVM.messages.filter { msg in
+                let f = msg.folderId.lowercased()
+                return !f.contains("trash") && !f.contains("spam")
+            }.map(\.id))
             let latestMsg = controller.inboxVM.messages
-                .filter { $0.category == .otp }
+                .filter { $0.category == .otp && activeIds.contains($0.id) }
                 .max(by: { $0.receivedAt < $1.receivedAt })
             if let latestMsg,
                let ext = controller.inboxVM.extractionsByMessageId[latestMsg.id],
                case let .otp(otp) = ext.data {
                 return otp
             }
-            return controller.inboxVM.extractionsByMessageId.values.compactMap { ext -> OtpExtraction? in
-                if case let .otp(otp) = ext.data { return otp }
-                return nil
-            }.first
+            return controller.inboxVM.extractionsByMessageId.values
+                .filter { activeIds.isEmpty || activeIds.contains($0.messageId) }
+                .sorted(by: { $0.extractedAt > $1.extractedAt })
+                .compactMap { ext -> OtpExtraction? in
+                    if case let .otp(otp) = ext.data { return otp }
+                    return nil
+                }.first
         }()
 
         VStack(alignment: .leading, spacing: 8) {
@@ -970,7 +1051,9 @@ struct MenuBarHelperView: View {
             Button("写邮件") {
                 NSApp.activate(ignoringOtherApps: true)
                 openWindow(id: "main")
-                controller.composeVM.open(accounts: controller.inboxVM.accounts)
+                Task {
+                    await controller.composeVM.openRestoringDraft(accounts: controller.inboxVM.accounts)
+                }
             }
             Divider()
             Button("退出 AetherMail") {

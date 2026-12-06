@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use aethermail_types::{
@@ -71,15 +72,49 @@ impl ImapSession {
         format!("A{:04}", self.tag_seq)
     }
 
+    async fn read_lossy_line(&mut self, timeout: Duration) -> CoreResult<(usize, String)> {
+        let mut buf = Vec::new();
+        let n = tokio::time::timeout(timeout, self.reader.read_until(b'\n', &mut buf))
+            .await
+            .map_err(|_| CoreError::Sync("IMAP line read timed out".into()))?
+            .map_err(|e| CoreError::Sync(format!("IMAP read failed: {e}")))?;
+        let line = String::from_utf8_lossy(&buf)
+            .trim_end_matches(&['\r', '\n'][..])
+            .to_string();
+        Ok((n, line))
+    }
+
+    async fn read_literal_bytes(&mut self, len: usize) -> CoreResult<Vec<u8>> {
+        let mut lit_buf = vec![0u8; len];
+        let mut offset = 0usize;
+        while offset < len {
+            let chunk_end = (offset + 65_536).min(len);
+            let n = tokio::time::timeout(
+                IMAP_LITERAL_TIMEOUT,
+                self.reader.read(&mut lit_buf[offset..chunk_end]),
+            )
+            .await
+            .map_err(|_| CoreError::Sync("IMAP literal read timed out".into()))?
+            .map_err(|e| CoreError::Sync(format!("IMAP literal read failed: {e}")))?;
+            if n == 0 {
+                return Err(CoreError::Sync(
+                    "IMAP server closed connection mid-literal".into(),
+                ));
+            }
+            offset += n;
+        }
+        Ok(lit_buf)
+    }
+
     async fn write_raw(&mut self, data: &str) -> CoreResult<()> {
         let stream = self.reader.get_mut();
-        stream
-            .write_all(data.as_bytes())
+        tokio::time::timeout(IMAP_IO_TIMEOUT, stream.write_all(data.as_bytes()))
             .await
+            .map_err(|_| CoreError::Sync("IMAP write timed out".into()))?
             .map_err(|e| CoreError::Sync(format!("IMAP write failed: {e}")))?;
-        stream
-            .flush()
+        tokio::time::timeout(IMAP_IO_TIMEOUT, stream.flush())
             .await
+            .map_err(|_| CoreError::Sync("IMAP flush timed out".into()))?
             .map_err(|e| CoreError::Sync(format!("IMAP flush failed: {e}")))?;
         Ok(())
     }
@@ -90,43 +125,53 @@ impl ImapSession {
 
         let mut untagged = Vec::new();
         let mut literals = Vec::new();
-        let mut line = String::new();
 
         loop {
-            line.clear();
-            let n = tokio::time::timeout(IMAP_IO_TIMEOUT, self.reader.read_line(&mut line))
-                .await
-                .map_err(|_| CoreError::Sync(format!("IMAP command `{cmd}` timed out")))?
-                .map_err(|e| CoreError::Sync(format!("IMAP read failed: {e}")))?;
+            let (n, current_line) = self.read_lossy_line(IMAP_IO_TIMEOUT).await?;
             if n == 0 {
                 return Err(CoreError::Sync("IMAP server closed connection".into()));
             }
-            let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
 
-            if trimmed.starts_with(&format!("{tag} ")) {
-                let rest = &trimmed[tag.len() + 1..];
+            if current_line.starts_with(&format!("{tag} ")) {
+                let rest = &current_line[tag.len() + 1..];
                 let ok = rest.to_ascii_uppercase().starts_with("OK");
                 return Ok(ImapResponse {
                     untagged,
                     literals,
                     tagged_ok: ok,
-                    status_line: trimmed,
+                    status_line: current_line,
                 });
             }
 
-            if let Some(lit_len) = parse_literal_len(&trimmed) {
-                let mut lit_buf = vec![0u8; lit_len];
-                tokio::time::timeout(IMAP_LITERAL_TIMEOUT, self.reader.read_exact(&mut lit_buf))
-                    .await
-                    .map_err(|_| CoreError::Sync("IMAP literal read timed out".into()))?
-                    .map_err(|e| CoreError::Sync(format!("IMAP literal read failed: {e}")))?;
-                // Consume trailing line like ` FLAGS (\Seen))\r\n` or `)\r\n`
-                let mut tail = String::new();
-                let _ = tokio::time::timeout(IMAP_IO_TIMEOUT, self.reader.read_line(&mut tail)).await;
-                let combined_hdr = format!("{trimmed} {}", tail.trim());
-                literals.push((combined_hdr, lit_buf));
+            if let Some(mut lit_len) = parse_literal_len(&current_line) {
+                let mut combined_hdr = current_line.clone();
+                loop {
+                    let lit_buf = self.read_literal_bytes(lit_len).await?;
+                    let (tn, tail) = self.read_lossy_line(IMAP_IO_TIMEOUT).await?;
+                    let next_lit = if tn > 0 { parse_literal_len(&tail) } else { None };
+                    if tn > 0 && next_lit.is_none() && !tail.starts_with(&format!("{tag} ")) {
+                        combined_hdr = format!("{combined_hdr} {}", tail.trim());
+                    }
+                    literals.push((combined_hdr.clone(), lit_buf));
+                    if let Some(next_len) = next_lit {
+                        combined_hdr = format!("{combined_hdr} {}", tail.trim());
+                        lit_len = next_len;
+                        continue;
+                    }
+                    if tn > 0 && tail.starts_with(&format!("{tag} ")) {
+                        let rest = &tail[tag.len() + 1..];
+                        let ok = rest.to_ascii_uppercase().starts_with("OK");
+                        return Ok(ImapResponse {
+                            untagged,
+                            literals,
+                            tagged_ok: ok,
+                            status_line: tail,
+                        });
+                    }
+                    break;
+                }
             } else {
-                untagged.push(trimmed);
+                untagged.push(current_line);
             }
         }
     }
@@ -137,7 +182,8 @@ fn parse_literal_len(line: &str) -> Option<usize> {
         return None;
     }
     let open = line.rfind('{')?;
-    line[open + 1..line.len() - 1].parse::<usize>().ok()
+    let inner = line[open + 1..line.len() - 1].trim_end_matches('+');
+    inner.parse::<usize>().ok()
 }
 
 fn imap_endpoint(account: &AccountConfig) -> CoreResult<ServerEndpoint> {
@@ -149,12 +195,12 @@ fn imap_endpoint(account: &AccountConfig) -> CoreResult<ServerEndpoint> {
         .ok_or_else(|| CoreError::Validation("IMAP endpoint is not configured".into()))
 }
 
-fn password_creds(credentials: &CredentialPayload) -> CoreResult<(&str, &str)> {
+fn password_creds(credentials: &CredentialPayload) -> CoreResult<(&str, &str, bool)> {
     match credentials {
         CredentialPayload::Password { username, secret } => {
-            Ok((username.as_str(), secret.as_str()))
+            Ok((username.as_str(), secret.as_str(), false))
         }
-        CredentialPayload::OAuth2 { access_token, .. } => Ok(("", access_token.as_str())),
+        CredentialPayload::OAuth2 { access_token, .. } => Ok(("", access_token.as_str(), true)),
     }
 }
 
@@ -238,9 +284,22 @@ fn map_imap_role(flags: &str, name: &str) -> FolderRole {
     }
 }
 
-fn parse_list_folders(account_id: &str, untagged: &[String]) -> Vec<Folder> {
+fn parse_list_folders(
+    account_id: &str,
+    untagged: &[String],
+    literals: &[(String, Vec<u8>)],
+) -> Vec<Folder> {
     let mut folders = Vec::new();
-    for line in untagged {
+    let mut lines: Vec<String> = untagged.to_vec();
+    for (hdr, bytes) in literals {
+        if hdr.to_ascii_uppercase().starts_with("* LIST ") {
+            let decoded_lit = String::from_utf8_lossy(bytes);
+            if let Some(brace) = hdr.rfind('{') {
+                lines.push(format!("{}\"{}\"", &hdr[..brace], decoded_lit));
+            }
+        }
+    }
+    for line in &lines {
         if !line.to_ascii_uppercase().starts_with("* LIST ") {
             continue;
         }
@@ -254,14 +313,18 @@ fn parse_list_folders(account_id: &str, untagged: &[String]) -> Vec<Folder> {
             continue;
         }
 
-        // Skip hierarchy delimiter (`"/"`, `"."`, or `NIL`) to reach the mailbox name token.
+        // Skip hierarchy delimiter (`"/"`, `"."`, or `NIL `) to reach the mailbox name token.
         let rest = if after_flags.starts_with('"') {
             if let Some(end_delim) = after_flags[1..].find('"') {
                 after_flags[end_delim + 2..].trim()
             } else {
                 continue;
             }
-        } else if let Some(after_nil) = after_flags.strip_prefix("NIL").or_else(|| after_flags.strip_prefix("nil")) {
+        } else if let Some(after_nil) = after_flags
+            .strip_prefix("NIL ")
+            .or_else(|| after_flags.strip_prefix("nil "))
+            .or_else(|| after_flags.strip_prefix("NIL\t"))
+        {
             after_nil.trim()
         } else {
             let mut parts = after_flags.splitn(2, char::is_whitespace);
@@ -294,6 +357,20 @@ fn parse_list_folders(account_id: &str, untagged: &[String]) -> Vec<Folder> {
         });
     }
     folders
+}
+
+fn parse_uid_validity(untagged: &[String]) -> Option<u32> {
+    for line in untagged {
+        let upper = line.to_ascii_uppercase();
+        if let Some(idx) = upper.find("[UIDVALIDITY ") {
+            let rest = &upper[idx + "[UIDVALIDITY ".len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(val) = digits.parse::<u32>() {
+                return Some(val);
+            }
+        }
+    }
+    None
 }
 
 fn parse_search_uids(untagged: &[String]) -> Vec<u32> {
@@ -416,44 +493,90 @@ async fn login_and_handshake(
     session: &mut ImapSession,
     account: &AccountConfig,
     credentials: &CredentialPayload,
-) -> CoreResult<()> {
-    let (user, secret) = password_creds(credentials)?;
+) -> CoreResult<String> {
+    let (user, secret, is_oauth) = password_creds(credentials)?;
     let effective_user = if user.is_empty() {
         account.email.as_str()
     } else {
         user
     };
 
-    let _ = session.command("CAPABILITY").await?;
+    let cap_resp = session.command("CAPABILITY").await?;
+    let mut caps_upper = cap_resp.untagged.join(" ").to_ascii_uppercase();
 
-    let escaped_user = effective_user.replace('\\', "\\\\").replace('"', "\\\"");
-    let escaped_secret = secret.replace('\\', "\\\\").replace('"', "\\\"");
-    let login_resp = session
-        .command(&format!("LOGIN \"{escaped_user}\" \"{escaped_secret}\""))
-        .await?;
-    if !login_resp.tagged_ok {
-        let upper = login_resp.status_line.to_ascii_uppercase();
-        if upper.contains("AUTHENTICATIONFAILED") || upper.contains("AUTH") || upper.contains("LOGIN") {
-            return Err(CoreError::Auth(format!(
-                "IMAP authentication failed: {}",
+    if is_oauth && caps_upper.contains("AUTH=XOAUTH2") {
+        let xoauth2 = STANDARD.encode(format!("user={effective_user}\x01auth=Bearer {secret}\x01\x01"));
+        let tag = session.next_tag();
+        session
+            .write_raw(&format!("{tag} AUTHENTICATE XOAUTH2 {xoauth2}\r\n"))
+            .await?;
+        loop {
+            let (n, line) = session.read_lossy_line(IMAP_IO_TIMEOUT).await?;
+            if n == 0 {
+                return Err(CoreError::Sync("IMAP closed during XOAUTH2 auth".into()));
+            }
+            if line.starts_with('+') {
+                session.write_raw("\r\n").await?;
+                continue;
+            }
+            if line.starts_with(&format!("{tag} ")) {
+                let ok = line[tag.len() + 1..].to_ascii_uppercase().starts_with("OK");
+                if !ok {
+                    return Err(CoreError::Auth(format!(
+                        "IMAP XOAUTH2 authentication failed: {line}"
+                    )));
+                }
+                break;
+            }
+        }
+    } else {
+        let escaped_user = effective_user.replace('\\', "\\\\").replace('"', "\\\"");
+        let escaped_secret = secret.replace('\\', "\\\\").replace('"', "\\\"");
+        let login_resp = session
+            .command(&format!("LOGIN \"{escaped_user}\" \"{escaped_secret}\""))
+            .await?;
+        if !login_resp.tagged_ok {
+            let upper = login_resp.status_line.to_ascii_uppercase();
+            if upper.contains("AUTHENTICATIONFAILED")
+                || upper.contains("AUTHORIZATIONFAILED")
+                || upper.contains("AUTH")
+                || upper.contains("LOGIN")
+                || upper.contains("PASSWORD")
+            {
+                return Err(CoreError::Auth(format!(
+                    "IMAP authentication failed (for QQ/163/iCloud use an app-specific authorization password): {}",
+                    login_resp.status_line
+                )));
+            }
+            return Err(CoreError::Sync(format!(
+                "IMAP LOGIN rejected: {}",
                 login_resp.status_line
             )));
         }
-        return Err(CoreError::Sync(format!(
-            "IMAP LOGIN rejected: {}",
-            login_resp.status_line
-        )));
     }
 
-    if matches!(account.provider, ProviderKind::NetEase163 | ProviderKind::QQ) {
+    if !caps_upper.contains("UIDPLUS") {
+        if let Ok(post_cap) = session.command("CAPABILITY").await {
+            caps_upper = post_cap.untagged.join(" ").to_ascii_uppercase();
+        }
+    }
+
+    let email_lower = account.email.to_ascii_lowercase();
+    let needs_imap_id = matches!(account.provider, ProviderKind::NetEase163 | ProviderKind::QQ)
+        || (caps_upper.contains("ID")
+            && (email_lower.ends_with("@163.com")
+                || email_lower.ends_with("@126.com")
+                || email_lower.ends_with("@yeah.net")
+                || email_lower.ends_with("@qq.com")));
+    if needs_imap_id {
         let _ = session
             .command(
-                "ID (\"name\" \"AetherMail\" \"version\" \"0.1.0\" \"vendor\" \"AetherMail\" \"support-email\" \"support@aethermail.local\")",
+                "ID (\"name\" \"AetherMail\" \"version\" \"1.4.2\" \"vendor\" \"AetherMail\" \"support-email\" \"support@aethermail.local\")",
             )
             .await?;
     }
 
-    Ok(())
+    Ok(caps_upper)
 }
 
 async fn command_with_throttle_retry(
@@ -520,24 +643,39 @@ async fn sync_imap_inner(
 ) -> CoreResult<SyncBatchOutcome> {
     let endpoint = imap_endpoint(account)?;
     let mut session = ImapSession::connect(&endpoint).await?;
-    login_and_handshake(&mut session, account, credentials).await?;
+    let _caps = login_and_handshake(&mut session, account, credentials).await?;
 
     let list_resp = session.command("LIST \"\" \"*\"").await?;
-    let folders = parse_list_folders(&account.id, &list_resp.untagged);
+    let mut folders = parse_list_folders(&account.id, &list_resp.untagged, &list_resp.literals);
 
     let sel_resp = session.command("SELECT \"INBOX\"").await?;
     if !sel_resp.tagged_ok {
         return Err(CoreError::Sync(format!(
-            "IMAP SELECT INBOX failed: {}",
+            "IMAP SELECT INBOX failed (check IMAP access / authorization code settings): {}",
             sel_resp.status_line
         )));
     }
+    let inbox_uid_validity = parse_uid_validity(&sel_resp.untagged);
+    if let Some(uv) = inbox_uid_validity
+        && let Some(inbox_folder) = folders.iter_mut().find(|f| f.role == FolderRole::Inbox)
+    {
+        inbox_folder.uid_validity = Some(uv);
+    }
 
-    let uidnext_floor: Option<u32> = options
-        .cursor
-        .as_deref()
-        .and_then(|c| c.strip_prefix("uidnext:"))
-        .and_then(|s| s.parse::<u32>().ok());
+    let uidvalidity_changed = options
+        .expected_uid_validity
+        .zip(inbox_uid_validity)
+        .is_some_and(|(prev, curr)| prev != curr);
+
+    let uidnext_floor: Option<u32> = if uidvalidity_changed {
+        None
+    } else {
+        options
+            .cursor
+            .as_deref()
+            .and_then(|c| c.strip_prefix("uidnext:"))
+            .and_then(|s| s.parse::<u32>().ok())
+    };
 
     let search_cmd = match options.phase {
         SyncPhase::HeadersFast => {
@@ -671,8 +809,9 @@ async fn sync_imap_inner(
 
     let oldest_uid = fetched_messages.iter().filter_map(|m| m.uid).min();
 
-    // Best-effort quick sync of Sent / Archive / Trash so sent & archived views work immediately,
-    // skipping secondary folders during backward historical INBOX backfill.
+    let mut folder_cursors: HashMap<String, String> = HashMap::new();
+    // Best-effort incremental sync of Sent / Archive / Trash so sent & archived views stay fresh
+    // without re-downloading identical UIDs on every incremental poll.
     if options.phase != SyncPhase::HeadersFast && options.before_uid.is_none() {
         let secondary_roles = [FolderRole::Sent, FolderRole::Archive, FolderRole::Trash];
         for target_role in secondary_roles {
@@ -680,36 +819,68 @@ async fn sync_imap_inner(
                 let escaped_box = sec_folder.remote_id.replace('\\', "\\\\").replace('"', "\\\"");
                 if let Ok(sel) = session.command(&format!("SELECT \"{escaped_box}\"")).await
                     && sel.tagged_ok
-                    && let Ok(sr) = session.command("UID SEARCH ALL").await
                 {
-                    let mut sec_uids = parse_search_uids(&sr.untagged);
-                    let cap = 10usize;
-                    if sec_uids.len() > cap {
-                        sec_uids = sec_uids[sec_uids.len() - cap..].to_vec();
-                    }
-                    if !sec_uids.is_empty() {
-                        let uid_set = sec_uids.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
-                        if let Ok(fr) = command_with_throttle_retry(
-                            &mut session,
-                            &format!("UID FETCH {uid_set} (UID FLAGS INTERNALDATE BODY.PEEK[])"),
-                            &options.retry_policy,
-                        )
-                        .await
-                        {
-                            for (idx, (hdr_line, bytes)) in fr.literals.into_iter().enumerate() {
-                                let fallback_uid = sec_uids.get(idx).copied().unwrap_or(0);
-                                let parsed_uid = extract_uid_from_fetch_header(&hdr_line).unwrap_or(fallback_uid);
-                                let is_read = hdr_line.contains("\\Seen");
-                                let is_starred = hdr_line.contains("\\Flagged");
-                                let internal_date = parse_internaldate_from_fetch(&hdr_line);
-                                fetched_messages.push(build_fetched_from_raw(
-                                    parsed_uid,
-                                    &sec_folder.remote_id,
-                                    bytes,
-                                    is_read,
-                                    is_starred,
-                                    internal_date,
-                                ));
+                    let sec_floor: Option<u32> = options
+                        .folder_cursors
+                        .get(&sec_folder.remote_id)
+                        .and_then(|c| c.strip_prefix("uidnext:"))
+                        .and_then(|s| s.parse::<u32>().ok());
+                    let sec_search_cmd = match sec_floor {
+                        Some(floor) => format!("UID SEARCH UID {floor}:*"),
+                        None => "UID SEARCH ALL".to_string(),
+                    };
+                    if let Ok(sr) = session.command(&sec_search_cmd).await {
+                        let mut sec_uids = parse_search_uids(&sr.untagged);
+                        if let Some(floor) = sec_floor {
+                            sec_uids.retain(|&uid| uid >= floor);
+                        }
+                        if sec_floor.is_none() {
+                            let cap = 10usize;
+                            if sec_uids.len() > cap {
+                                sec_uids = sec_uids[sec_uids.len() - cap..].to_vec();
+                            }
+                        }
+                        if let Some(&sec_max) = sec_uids.iter().max() {
+                            let next_f = sec_max.saturating_add(1).max(sec_floor.unwrap_or(1));
+                            folder_cursors.insert(
+                                sec_folder.remote_id.clone(),
+                                format!("uidnext:{next_f}"),
+                            );
+                        } else if let Some(floor) = sec_floor {
+                            folder_cursors.insert(
+                                sec_folder.remote_id.clone(),
+                                format!("uidnext:{floor}"),
+                            );
+                        }
+                        if !sec_uids.is_empty() {
+                            let uid_set = sec_uids
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            if let Ok(fr) = command_with_throttle_retry(
+                                &mut session,
+                                &format!("UID FETCH {uid_set} (UID FLAGS INTERNALDATE BODY.PEEK[])"),
+                                &options.retry_policy,
+                            )
+                            .await
+                            {
+                                for (idx, (hdr_line, bytes)) in fr.literals.into_iter().enumerate() {
+                                    let fallback_uid = sec_uids.get(idx).copied().unwrap_or(0);
+                                    let parsed_uid =
+                                        extract_uid_from_fetch_header(&hdr_line).unwrap_or(fallback_uid);
+                                    let is_read = hdr_line.contains("\\Seen");
+                                    let is_starred = hdr_line.contains("\\Flagged");
+                                    let internal_date = parse_internaldate_from_fetch(&hdr_line);
+                                    fetched_messages.push(build_fetched_from_raw(
+                                        parsed_uid,
+                                        &sec_folder.remote_id,
+                                        bytes,
+                                        is_read,
+                                        is_starred,
+                                        internal_date,
+                                    ));
+                                }
                             }
                         }
                     }
@@ -771,7 +942,24 @@ async fn sync_imap_inner(
         next_page_token: None,
         has_more_history,
         total_remote_hint: Some(total_matching),
+        uid_validity: inbox_uid_validity,
+        folder_cursors,
     })
+}
+
+async fn expunge_uids(session: &mut ImapSession, uid_set: &str, supports_uidplus: bool) -> CoreResult<()> {
+    let resp = if supports_uidplus {
+        session.command(&format!("UID EXPUNGE {uid_set}")).await?
+    } else {
+        session.command("EXPUNGE").await?
+    };
+    if !resp.tagged_ok {
+        return Err(CoreError::Sync(format!(
+            "IMAP EXPUNGE failed: {}",
+            resp.status_line
+        )));
+    }
+    Ok(())
 }
 
 pub async fn mutate_imap(
@@ -783,32 +971,52 @@ pub async fn mutate_imap(
 ) -> CoreResult<()> {
     let endpoint = imap_endpoint(account)?;
     let mut session = ImapSession::connect(&endpoint).await?;
-    login_and_handshake(&mut session, account, credentials).await?;
+    let caps = login_and_handshake(&mut session, account, credentials).await?;
+    let supports_uidplus = caps.contains("UIDPLUS");
     let folder = folder_remote_id.unwrap_or("INBOX");
-    session.command(&format!("SELECT \"{folder}\"")).await?;
+    let escaped_folder = folder.replace('\\', "\\\\").replace('"', "\\\"");
+    let sel_resp = session.command(&format!("SELECT \"{escaped_folder}\"")).await?;
+    if !sel_resp.tagged_ok {
+        return Err(CoreError::Sync(format!(
+            "IMAP SELECT `{folder}` failed for mutation: {}",
+            sel_resp.status_line
+        )));
+    }
 
     let uid_set = remote_ids.join(",");
     if !uid_set.is_empty() {
         match mutation {
             MessageMutation::MarkRead(true) => {
-                session
+                let r = session
                     .command(&format!("UID STORE {uid_set} +FLAGS.SILENT (\\Seen)"))
                     .await?;
+                if !r.tagged_ok {
+                    return Err(CoreError::Sync(format!("IMAP MarkRead failed: {}", r.status_line)));
+                }
             }
             MessageMutation::MarkRead(false) => {
-                session
+                let r = session
                     .command(&format!("UID STORE {uid_set} -FLAGS.SILENT (\\Seen)"))
                     .await?;
+                if !r.tagged_ok {
+                    return Err(CoreError::Sync(format!("IMAP MarkUnread failed: {}", r.status_line)));
+                }
             }
             MessageMutation::MarkStarred(true) => {
-                session
+                let r = session
                     .command(&format!("UID STORE {uid_set} +FLAGS.SILENT (\\Flagged)"))
                     .await?;
+                if !r.tagged_ok {
+                    return Err(CoreError::Sync(format!("IMAP Star failed: {}", r.status_line)));
+                }
             }
             MessageMutation::MarkStarred(false) => {
-                session
+                let r = session
                     .command(&format!("UID STORE {uid_set} -FLAGS.SILENT (\\Flagged)"))
                     .await?;
+                if !r.tagged_ok {
+                    return Err(CoreError::Sync(format!("IMAP Unstar failed: {}", r.status_line)));
+                }
             }
             MessageMutation::MoveToFolder { folder_id } => {
                 let escaped_target = folder_id.replace('\\', "\\\\").replace('"', "\\\"");
@@ -829,17 +1037,29 @@ pub async fn mutate_imap(
                             copy_resp.status_line
                         )));
                     }
-                    let _ = session
+                    let del_resp = session
                         .command(&format!("UID STORE {uid_set} +FLAGS.SILENT (\\Deleted)"))
                         .await?;
-                    let _ = session.command("EXPUNGE").await?;
+                    if !del_resp.tagged_ok {
+                        return Err(CoreError::Sync(format!(
+                            "IMAP STORE \\Deleted failed after COPY: {}",
+                            del_resp.status_line
+                        )));
+                    }
+                    expunge_uids(&mut session, &uid_set, supports_uidplus).await?;
                 }
             }
             MessageMutation::Delete { permanent: true } => {
-                session
+                let del_resp = session
                     .command(&format!("UID STORE {uid_set} +FLAGS.SILENT (\\Deleted)"))
                     .await?;
-                let _ = session.command("EXPUNGE").await?;
+                if !del_resp.tagged_ok {
+                    return Err(CoreError::Sync(format!(
+                        "IMAP permanent delete STORE failed: {}",
+                        del_resp.status_line
+                    )));
+                }
+                expunge_uids(&mut session, &uid_set, supports_uidplus).await?;
             }
             MessageMutation::Delete { permanent: false } => {
                 let moved = match session.command(&format!("UID MOVE {uid_set} \"Trash\"")).await {
@@ -847,16 +1067,25 @@ pub async fn mutate_imap(
                     Err(_) => false,
                 };
                 if !moved {
-                    if let Ok(copy_resp) = session
+                    let copy_resp = session
                         .command(&format!("UID COPY {uid_set} \"Trash\""))
-                        .await
-                        && copy_resp.tagged_ok
-                    {
-                        let _ = session
-                            .command(&format!("UID STORE {uid_set} +FLAGS.SILENT (\\Deleted)"))
-                            .await?;
-                        let _ = session.command("EXPUNGE").await?;
+                        .await?;
+                    if !copy_resp.tagged_ok {
+                        return Err(CoreError::Sync(format!(
+                            "IMAP Trash MOVE/COPY failed: {}",
+                            copy_resp.status_line
+                        )));
                     }
+                    let del_resp = session
+                        .command(&format!("UID STORE {uid_set} +FLAGS.SILENT (\\Deleted)"))
+                        .await?;
+                    if !del_resp.tagged_ok {
+                        return Err(CoreError::Sync(format!(
+                            "IMAP STORE \\Deleted failed: {}",
+                            del_resp.status_line
+                        )));
+                    }
+                    expunge_uids(&mut session, &uid_set, supports_uidplus).await?;
                 }
             }
             MessageMutation::AddLabel(_) | MessageMutation::RemoveLabel(_) => {}
@@ -903,18 +1132,21 @@ pub async fn watch_imap_idle_with_keepalive(
         let tag = session.next_tag();
         session.write_raw(&format!("{tag} IDLE\r\n")).await?;
 
-        let mut line = String::new();
-        let ack = session.reader.read_line(&mut line).await.map_err(|e| {
-            CoreError::Sync(format!("IMAP IDLE continuation read failed: {e}"))
-        })?;
-        if ack == 0 {
+        let (ack_n, ack_line) = session.read_lossy_line(IMAP_IO_TIMEOUT).await?;
+        if ack_n == 0 {
             connection_lost = true;
             break;
         }
+        if ack_line.starts_with(&format!("{tag} ")) {
+            return Err(CoreError::Sync(format!(
+                "IMAP IDLE rejected by server: {ack_line}"
+            )));
+        }
 
         let mut push_exists: Option<u32> = None;
+        let mut buf = Vec::new();
         loop {
-            line.clear();
+            buf.clear();
             tokio::select! {
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
@@ -925,13 +1157,14 @@ pub async fn watch_imap_idle_with_keepalive(
                     // RFC 2177: exit IDLE cleanly so server doesn't drop an idle socket.
                     break;
                 }
-                res = session.reader.read_line(&mut line) => {
+                res = session.reader.read_until(b'\n', &mut buf) => {
                     match res {
                         Ok(0) | Err(_) => {
                             connection_lost = true;
                             break;
                         }
                         Ok(_) => {
+                            let line = String::from_utf8_lossy(&buf);
                             let upper = line.trim().to_ascii_uppercase();
                             if upper.starts_with("* ") && upper.contains(" EXISTS") {
                                 push_exists = upper
@@ -953,16 +1186,29 @@ pub async fn watch_imap_idle_with_keepalive(
             break;
         }
 
-        session.write_raw("DONE\r\n").await?;
+        let done_timeout = if *shutdown.borrow() {
+            Duration::from_secs(3)
+        } else {
+            IMAP_IO_TIMEOUT
+        };
+        if tokio::time::timeout(done_timeout, session.write_raw("DONE\r\n"))
+            .await
+            .is_err()
+        {
+            connection_lost = true;
+            break;
+        }
         loop {
-            line.clear();
-            let n = session.reader.read_line(&mut line).await.unwrap_or(0);
-            if n == 0 {
-                connection_lost = true;
-                break;
-            }
-            if line.starts_with(&format!("{tag} ")) {
-                break;
+            match session.read_lossy_line(done_timeout).await {
+                Ok((0, _)) | Err(_) => {
+                    connection_lost = true;
+                    break;
+                }
+                Ok((_, done_line)) => {
+                    if done_line.starts_with(&format!("{tag} ")) {
+                        break;
+                    }
+                }
             }
         }
         if connection_lost {
@@ -970,9 +1216,6 @@ pub async fn watch_imap_idle_with_keepalive(
         }
 
         if let Some(exists_seq) = push_exists {
-            let _ = session
-                .command(&format!("FETCH {exists_seq} (UID FLAGS INTERNALDATE BODY.PEEK[])"))
-                .await;
             let _ = event_tx.send(CoreEvent::MessagesChanged {
                 account_id: account.id.clone(),
                 folder_id: Some(folder.to_string()),

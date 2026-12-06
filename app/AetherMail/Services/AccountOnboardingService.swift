@@ -511,16 +511,33 @@ public enum ClipboardCodeDetector {
 // MARK: - Human-Readable Error Translation
 
 public enum FriendlyErrorTranslator {
-    public static func translate(_ error: Error, provider: ProviderKind) -> (summary: String, hint: String) {
+    public static func translate(_ error: Error, provider: ProviderKind = .customImap) -> (summary: String, hint: String) {
+        if let kcErr = error as? KeychainError {
+            return (kcErr.errorDescription ?? "macOS 钥匙串读写失败", "请重新输入授权码或检查系统钥匙串访问权限。")
+        }
+        if let oauthErr = error as? OAuthLoopbackError {
+            return (oauthErr.errorDescription ?? "浏览器 OAuth2 授权失败", "请重试浏览器授权，或改用「授权码 / 应用密码」接入。")
+        }
         if case let CoreClientError.rpcError(rpc) = error, rpc.code == .authError {
             return authFailureDiagnosis(for: provider, detail: rpc.message)
+        }
+        if let urlErr = error as? URLError {
+            if urlErr.code == .timedOut {
+                if provider == .gmail {
+                    return ("连接 Google 服务器超时", "请确认系统代理或网络可访问 imap.gmail.com:993，或稍后再试。")
+                }
+                return ("连接邮箱服务器超时", "请检查网络连接、系统代理或端口设置后重试。")
+            }
+            if urlErr.code == .notConnectedToInternet || urlErr.code == .networkConnectionLost {
+                return ("当前网络连接不可用", "请检查 Wi-Fi / 以太网连接后重试。")
+            }
         }
 
         let raw = ((error as? LocalizedError)?.errorDescription ?? error.localizedDescription).trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = raw.lowercased()
 
         if lower.contains("取消") || lower.contains("cancel") {
-            return ("已取消浏览器授权", "可重新点击授权，或展开「高级选项」改用应用专用密码接入。")
+            return ("已取消操作", "可随时重试，或展开「高级选项」改用应用专用密码。")
         }
         if lower.contains("timeout") || lower.contains("timed out") || lower.contains("超时") {
             if provider == .gmail {
@@ -535,7 +552,7 @@ public enum FriendlyErrorTranslator {
             return ("无法连接到邮箱服务器：\(raw)", "请展开「高级选项」检查 IMAP/SMTP 服务器地址、端口（常见 993/465/587）和加密模式。")
         }
 
-        return ("连接或同步未完成：\(raw)", "请检查邮箱地址与授权码是否正确，或查看「高级选项」中的服务器配置。")
+        return ("操作未能完成：\(raw)", "请检查网络状态、账号凭据或服务器配置后重试。")
     }
 
     private static func authFailureDiagnosis(for provider: ProviderKind, detail: String) -> (summary: String, hint: String) {

@@ -9,29 +9,45 @@ public struct SemVer: Comparable, Equatable, Sendable {
     public let major: Int
     public let minor: Int
     public let patch: Int
+    public let preRelease: String?
 
-    public init(major: Int, minor: Int, patch: Int) {
+    public init(major: Int, minor: Int, patch: Int, preRelease: String? = nil) {
         self.major = major
         self.minor = minor
         self.patch = patch
+        self.preRelease = preRelease
     }
 
     public init?(parsing raw: String) {
         let trimmed = raw
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
-        let core = trimmed.split(separator: "-", maxSplits: 1).first.map(String.init) ?? trimmed
-        let parts = core.split(separator: ".").compactMap { Int($0) }
-        guard !parts.isEmpty else { return nil }
-        self.major = parts[0]
-        self.minor = parts.count > 1 ? parts[1] : 0
-        self.patch = parts.count > 2 ? parts[2] : 0
+        let splitPre = trimmed.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        let core = String(splitPre[0])
+        let pre = splitPre.count > 1 && !splitPre[1].isEmpty ? String(splitPre[1]) : nil
+        let rawParts = core.split(separator: ".", omittingEmptySubsequences: false)
+        guard !rawParts.isEmpty else { return nil }
+        var ints: [Int] = []
+        for part in rawParts {
+            guard let val = Int(part), val >= 0 else { return nil }
+            ints.append(val)
+        }
+        self.major = ints[0]
+        self.minor = ints.count > 1 ? ints[1] : 0
+        self.patch = ints.count > 2 ? ints[2] : 0
+        self.preRelease = pre
     }
 
     public static func < (lhs: SemVer, rhs: SemVer) -> Bool {
         if lhs.major != rhs.major { return lhs.major < rhs.major }
         if lhs.minor != rhs.minor { return lhs.minor < rhs.minor }
-        return lhs.patch < rhs.patch
+        if lhs.patch != rhs.patch { return lhs.patch < rhs.patch }
+        switch (lhs.preRelease, rhs.preRelease) {
+        case (nil, nil): return false
+        case (_?, nil): return true
+        case (nil, _?): return false
+        case let (l?, r?): return l < r
+        }
     }
 }
 
@@ -174,6 +190,8 @@ public final class AppUpdaterService {
     private let githubFallbackURLString: String
     private var isCheckInFlight = false
     private var activeInstallTask: Task<Void, Never>?
+    private var activeDownloadWorkDir: URL?
+    public private(set) var lastAvailableManifest: AppcastManifest?
 
     public var isOperationActive: Bool {
         switch state {
@@ -198,10 +216,10 @@ public final class AppUpdaterService {
         let info = Bundle.main.infoDictionary
         self.currentVersion = currentVersion
             ?? (info?["CFBundleShortVersionString"] as? String)
-            ?? "1.4.1"
+            ?? "1.4.2"
         self.currentBuild = currentBuild
-            ?? Int((info?["CFBundleVersion"] as? String) ?? "7")
-            ?? 7
+            ?? Int((info?["CFBundleVersion"] as? String) ?? "8")
+            ?? 8
         self.expectedTeamID = expectedTeamID
             ?? (info?["AetherMailExpectedTeamID"] as? String)
             ?? Self.defaultExpectedTeamID
@@ -278,13 +296,19 @@ public final class AppUpdaterService {
             let manifest = try await fetchLatestManifest()
             lastCheckedAt = Date()
             if Self.isNewer(manifest: manifest, currentVersion: currentVersion, currentBuild: currentBuild) {
+                lastAvailableManifest = manifest
                 state = .available(manifest)
                 isPresented = true
             } else {
+                lastAvailableManifest = nil
                 state = .upToDate(currentVersion: currentVersion)
             }
         } catch {
-            state = .failed(error.localizedDescription)
+            if error is CancellationError {
+                state = lastAvailableManifest.map { .available($0) } ?? .idle
+            } else {
+                state = .failed(error.localizedDescription)
+            }
         }
     }
 
@@ -388,13 +412,17 @@ public final class AppUpdaterService {
         let workDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("aethermail-update-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        activeDownloadWorkDir = workDir
+        lastAvailableManifest = manifest
 
         let ext = downloadURL.pathExtension.lowercased() == "dmg" ? "dmg" : "zip"
         let archiveURL = workDir.appendingPathComponent("AetherMail-update.\(ext)")
 
         do {
+            try Task.checkCancellation()
             state = .downloading(progress: 0.0)
             try await downloadFile(from: downloadURL, to: archiveURL, expectedBytes: manifest.sizeBytes)
+            try Task.checkCancellation()
 
             state = .verifying
             let actualSha = try Self.sha256Hex(of: archiveURL)
@@ -421,8 +449,21 @@ public final class AppUpdaterService {
             return extractedAppURL
         } catch {
             try? FileManager.default.removeItem(at: workDir)
+            if activeDownloadWorkDir == workDir {
+                activeDownloadWorkDir = nil
+            }
             throw error
         }
+    }
+
+    public func cancelUpdate() {
+        activeInstallTask?.cancel()
+        activeInstallTask = nil
+        if let dir = activeDownloadWorkDir {
+            try? FileManager.default.removeItem(at: dir)
+            activeDownloadWorkDir = nil
+        }
+        state = lastAvailableManifest.map { .available($0) } ?? .idle
     }
 
     public func downloadAndInstallUpdate(autoRelaunch: Bool = true) async {
@@ -446,11 +487,15 @@ public final class AppUpdaterService {
             activeInstallTask = nil
             return
         case let .available(manifest):
+            lastAvailableManifest = manifest
             let task = Task { @MainActor [weak self] in
                 guard let self else { return }
                 do {
                     let extractedApp = try await self.downloadAndVerify(manifest)
+                    try Task.checkCancellation()
                     await self.installExtractedApp(at: extractedApp, manifest: manifest, autoRelaunch: autoRelaunch)
+                } catch is CancellationError {
+                    self.state = self.lastAvailableManifest.map { .available($0) } ?? .idle
                 } catch {
                     self.state = .failed(error.localizedDescription)
                 }
@@ -458,6 +503,12 @@ public final class AppUpdaterService {
             activeInstallTask = task
             await task.value
             activeInstallTask = nil
+        case .failed:
+            if let manifest = lastAvailableManifest {
+                state = .available(manifest)
+                await downloadAndInstallUpdate(autoRelaunch: autoRelaunch)
+            }
+            return
         default:
             return
         }
@@ -466,10 +517,12 @@ public final class AppUpdaterService {
     public func installExtractedApp(at extractedAppURL: URL, manifest: AppcastManifest, autoRelaunch: Bool = true) async {
         let targetApp = targetAppURLProvider()
         if targetApp.path.hasPrefix("/Volumes/") || targetApp.path.contains("/AppTranslocation/") {
+            cleanupActiveWorkDir()
             state = .failed(UpdaterError.readOnlyInstallVolume(targetApp.path).localizedDescription)
             return
         }
         guard targetApp.pathExtension == "app" else {
+            cleanupActiveWorkDir()
             state = .failed(UpdaterError.installFailed("当前未以 .app 包形态运行（\(targetApp.path)）").localizedDescription)
             return
         }
@@ -482,12 +535,21 @@ public final class AppUpdaterService {
                 waitPID: autoRelaunch ? ProcessInfo.processInfo.processIdentifier : 0,
                 relaunch: autoRelaunch
             )
+            activeDownloadWorkDir = nil
             if autoRelaunch {
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 NSApplication.shared.terminate(nil)
             }
         } catch {
+            cleanupActiveWorkDir()
             state = .failed(error.localizedDescription)
+        }
+    }
+
+    private func cleanupActiveWorkDir() {
+        if let dir = activeDownloadWorkDir {
+            try? FileManager.default.removeItem(at: dir)
+            activeDownloadWorkDir = nil
         }
     }
 
@@ -511,7 +573,12 @@ public final class AppUpdaterService {
             throw UpdaterError.networkFailure("下载返回 HTTP \(http.statusCode)")
         }
         try? FileManager.default.removeItem(at: destination)
-        try FileManager.default.moveItem(at: tempURL, to: destination)
+        do {
+            try FileManager.default.moveItem(at: tempURL, to: destination)
+        } catch {
+            try? FileManager.default.removeItem(at: tempURL)
+            throw error
+        }
         state = .downloading(progress: 1.0)
     }
 
@@ -575,18 +642,23 @@ public final class AppUpdaterService {
     }
 
     public static func verifyCodeSignature(appURL: URL, expectedTeamID: String) async throws {
+        let trimmedTeamID = expectedTeamID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTeamID.isEmpty else {
+            throw UpdaterError.codeSignVerificationFailed("缺少预期的 TeamIdentifier 配置")
+        }
         let verify = try await runProcess("/usr/bin/codesign", arguments: [
             "--verify", "--deep", "--strict", "--verbose=2", appURL.path
         ])
         guard verify.exitCode == 0 else {
             throw UpdaterError.codeSignVerificationFailed(verify.stderr)
         }
-        if !expectedTeamID.isEmpty {
-            let info = try await runProcess("/usr/bin/codesign", arguments: ["-dv", "--verbose=4", appURL.path])
-            let combined = info.stdout + "\n" + info.stderr
-            guard combined.contains("TeamIdentifier=\(expectedTeamID)") else {
-                throw UpdaterError.codeSignVerificationFailed("TeamIdentifier 与预期（\(expectedTeamID)）不匹配")
-            }
+        let info = try await runProcess("/usr/bin/codesign", arguments: ["-dv", "--verbose=4", appURL.path])
+        let combined = info.stdout + "\n" + info.stderr
+        let hasExactTeam = combined
+            .split(whereSeparator: \.isNewline)
+            .contains { $0.trimmingCharacters(in: .whitespacesAndNewlines) == "TeamIdentifier=\(trimmedTeamID)" }
+        guard hasExactTeam else {
+            throw UpdaterError.codeSignVerificationFailed("TeamIdentifier 与预期（\(trimmedTeamID)）不匹配")
         }
     }
 
@@ -732,9 +804,12 @@ public final class AppUpdaterService {
 private final class OffMainThreadDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let expectedBytes: Int64
     private let onProgress: @Sendable (Double) -> Void
+    private let lock = NSLock()
     private var continuation: CheckedContinuation<(URL, URLResponse), Error>?
     private var lastReportTime: TimeInterval = 0
     private var session: URLSession?
+    private var downloadTask: URLSessionDownloadTask?
+    private var isCancelled = false
 
     private init(expectedBytes: Int64, onProgress: @escaping @Sendable (Double) -> Void) {
         self.expectedBytes = expectedBytes
@@ -756,13 +831,46 @@ private final class OffMainThreadDownloader: NSObject, URLSessionDownloadDelegat
         queue.maxConcurrentOperationCount = 1
         queue.qualityOfService = .userInitiated
         let dlSession = URLSession(configuration: cfg, delegate: delegate, delegateQueue: queue)
-        delegate.session = dlSession
 
-        return try await withCheckedThrowingContinuation { cont in
-            delegate.continuation = cont
-            let task = dlSession.downloadTask(with: request)
-            task.resume()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                delegate.lock.lock()
+                if delegate.isCancelled || Task.isCancelled {
+                    delegate.lock.unlock()
+                    dlSession.invalidateAndCancel()
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                delegate.session = dlSession
+                delegate.continuation = cont
+                let task = dlSession.downloadTask(with: request)
+                delegate.downloadTask = task
+                delegate.lock.unlock()
+                task.resume()
+            }
+        } onCancel: {
+            delegate.cancel()
         }
+    }
+
+    func cancel() {
+        lock.lock()
+        if isCancelled {
+            lock.unlock()
+            return
+        }
+        isCancelled = true
+        let cont = continuation
+        continuation = nil
+        let task = downloadTask
+        downloadTask = nil
+        let activeSession = session
+        session = nil
+        lock.unlock()
+
+        task?.cancel()
+        activeSession?.invalidateAndCancel()
+        cont?.resume(throwing: CancellationError())
     }
 
     func urlSession(
@@ -775,15 +883,24 @@ private final class OffMainThreadDownloader: NSObject, URLSessionDownloadDelegat
         let total = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : expectedBytes
         guard total > 0 else { return }
         let now = Date().timeIntervalSinceReferenceDate
-        if now - lastReportTime >= 0.08 {
+        if now - lastReportTime >= 0.08 || totalBytesWritten >= total {
             lastReportTime = now
             onProgress(min(1.0, Double(totalBytesWritten) / Double(total)))
         }
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        guard let cont = continuation else { return }
+        lock.lock()
+        guard !isCancelled, let cont = continuation else {
+            lock.unlock()
+            return
+        }
         continuation = nil
+        let activeSession = self.session
+        self.session = nil
+        self.downloadTask = nil
+        lock.unlock()
+
         let dest = FileManager.default.temporaryDirectory.appendingPathComponent("aethermail-dl-\(UUID().uuidString)")
         do {
             try? FileManager.default.removeItem(at: dest)
@@ -798,16 +915,24 @@ private final class OffMainThreadDownloader: NSObject, URLSessionDownloadDelegat
         } catch {
             cont.resume(throwing: error)
         }
-        self.session?.finishTasksAndInvalidate()
-        self.session = nil
+        activeSession?.finishTasksAndInvalidate()
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if let error, let cont = continuation {
-            continuation = nil
-            cont.resume(throwing: error)
-            self.session?.finishTasksAndInvalidate()
-            self.session = nil
+        guard let error else { return }
+        lock.lock()
+        guard let cont = continuation else {
+            lock.unlock()
+            return
         }
+        continuation = nil
+        let activeSession = self.session
+        self.session = nil
+        self.downloadTask = nil
+        let cancelled = isCancelled || (error as NSError).code == NSURLErrorCancelled
+        lock.unlock()
+
+        cont.resume(throwing: cancelled ? CancellationError() : error)
+        activeSession?.finishTasksAndInvalidate()
     }
 }

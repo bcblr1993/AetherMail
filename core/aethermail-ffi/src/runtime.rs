@@ -31,12 +31,13 @@ pub(crate) struct CoreRuntimeInner {
     cached_credentials: Mutex<HashMap<String, CredentialPayload>>,
     idle_watchers: Mutex<HashMap<String, watch::Sender<bool>>>,
     sync_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    oauth_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// Thread-safe Rust core runtime backing `AetherCoreHandle`.
 pub(crate) struct CoreRuntime {
     inner: Arc<CoreRuntimeInner>,
-    tokio_rt: tokio::runtime::Runtime,
+    tokio_rt: Option<tokio::runtime::Runtime>,
 }
 
 impl CoreRuntime {
@@ -72,9 +73,26 @@ impl CoreRuntime {
             cached_credentials: Mutex::new(HashMap::new()),
             idle_watchers: Mutex::new(HashMap::new()),
             sync_locks: Mutex::new(HashMap::new()),
+            oauth_locks: Mutex::new(HashMap::new()),
         });
 
-        Ok(Self { inner, tokio_rt })
+        if let Some(search_idx) = &inner.search
+            && search_idx.doc_count().unwrap_or(0) == 0
+            && inner.storage.stats().is_ok_and(|st| st.message_count > 0)
+        {
+            let _ = inner.reindex_account_scope(None);
+        }
+
+        Ok(Self {
+            inner,
+            tokio_rt: Some(tokio_rt),
+        })
+    }
+
+    fn runtime_ref(&self) -> CoreResult<&tokio::runtime::Runtime> {
+        self.tokio_rt
+            .as_ref()
+            .ok_or_else(|| CoreError::Internal("runtime is shutting down".into()))
     }
 
     pub(crate) fn shutdown(&self) {
@@ -86,6 +104,13 @@ impl CoreRuntime {
         if let Ok(mut guard) = self.inner.events.lock() {
             guard.1 = true;
             self.inner.events_cv.notify_all();
+        }
+    }
+
+    pub(crate) fn shutdown_and_drop(mut self) {
+        self.shutdown();
+        if let Some(rt) = self.tokio_rt.take() {
+            rt.shutdown_timeout(Duration::from_secs(2));
         }
     }
 
@@ -113,6 +138,14 @@ impl CoreRuntimeInner {
 
     fn account_sync_lock(&self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.sync_locks.lock().unwrap_or_else(|e| e.into_inner());
+        locks
+            .entry(account_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn account_oauth_lock(&self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.oauth_locks.lock().unwrap_or_else(|e| e.into_inner());
         locks
             .entry(account_id.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
@@ -288,14 +321,13 @@ impl CoreRuntime {
             }
             RpcCommand::RunRuleBackfill { request } => {
                 let inner_cb = Arc::clone(&self.inner);
-                let result = self.inner.auto.run_backfill_with_progress(
+                let (result, modified_ids) = self.inner.auto.run_backfill_collecting_ids(
                     &self.inner.storage,
                     &request,
                     |event| inner_cb.push_event(event),
                 )?;
-                if !request.dry_run && result.modified_count > 0 {
-                    self.inner
-                        .reindex_account_scope(request.account_id.as_deref())?;
+                if !request.dry_run && !modified_ids.is_empty() {
+                    self.inner.reindex_message_ids(&modified_ids)?;
                 }
                 to_json_value(result)
             }
@@ -305,7 +337,7 @@ impl CoreRuntime {
                 full_sync,
             } => {
                 self.inner.cache_credentials(&account_id, &credentials);
-                self.tokio_rt
+                self.runtime_ref()?
                     .block_on(self.inner.sync_account_async(&account_id, &credentials, full_sync))?;
                 Ok(serde_json::Value::Bool(true))
             }
@@ -317,7 +349,7 @@ impl CoreRuntime {
                 self.inner
                     .cache_credentials(&message.account_id, &credentials);
                 let account = self.inner.find_account(&message.account_id)?;
-                let send_res = self.tokio_rt.block_on(async {
+                let send_res = self.runtime_ref()?.block_on(async {
                     let active_creds = self
                         .inner
                         .ensure_fresh_credentials(&account, &credentials, false)
@@ -335,23 +367,25 @@ impl CoreRuntime {
                         .await
                     {
                         Ok(r) => Ok(r),
-                        Err(CoreError::Auth(_)) => {
-                            if let Ok(refreshed) = self
+                        Err(orig_err @ CoreError::Auth(_)) => {
+                            match self
                                 .inner
                                 .ensure_fresh_credentials(&account, &active_creds, true)
                                 .await
                             {
-                                self.inner
-                                    .sync
-                                    .send_message_with_retry(
-                                        &account,
-                                        &refreshed,
-                                        &message,
-                                        &RetryPolicy::default(),
-                                    )
-                                    .await
-                            } else {
-                                Err(CoreError::Auth("OAuth2/SMTP authentication failed".into()))
+                                Ok(refreshed) => {
+                                    self.inner
+                                        .sync
+                                        .send_message_with_retry(
+                                            &account,
+                                            &refreshed,
+                                            &message,
+                                            &RetryPolicy::default(),
+                                        )
+                                        .await
+                                }
+                                Err(refresh_err @ CoreError::Auth(_)) => Err(refresh_err),
+                                Err(_) => Err(orig_err),
                             }
                         }
                         Err(err) => Err(err),
@@ -404,7 +438,7 @@ impl CoreRuntime {
                 redirect_uri,
                 token_url_override,
             } => {
-                let result = self.tokio_rt.block_on(self.inner.sync.complete_oauth2_pkce(
+                let result = self.runtime_ref()?.block_on(self.inner.sync.complete_oauth2_pkce(
                     provider,
                     &client_id,
                     &code,
@@ -419,7 +453,7 @@ impl CoreRuntime {
                 credentials,
             } => {
                 self.inner.cache_credentials(&account_id, &credentials);
-                let result = self.tokio_rt.block_on(
+                let result = self.runtime_ref()?.block_on(
                     self.inner
                         .flush_pending_mutations_for_account(&account_id, &credentials),
                 )?;
@@ -449,7 +483,7 @@ impl CoreRuntime {
                 history_days,
             } => {
                 self.inner.cache_credentials(&account_id, &credentials);
-                let result = self.tokio_rt.block_on(self.inner.backfill_history_async(
+                let result = self.runtime_ref()?.block_on(self.inner.backfill_history_async(
                     &account_id,
                     &credentials,
                     before_uid,
@@ -505,6 +539,32 @@ impl CoreRuntimeInner {
         Ok(ids)
     }
 
+    fn reindex_message_ids(&self, message_ids: &[String]) -> CoreResult<()> {
+        let Some(search) = &self.search else {
+            return Ok(());
+        };
+        if message_ids.is_empty() {
+            return Ok(());
+        }
+        let mut batch = Vec::with_capacity(message_ids.len());
+        let mut deleted = false;
+        for id in message_ids {
+            if let Ok(detail) = self.storage.get_message(id) {
+                batch.push(detail);
+            } else {
+                search.delete_message(id)?;
+                deleted = true;
+            }
+        }
+        if !batch.is_empty() {
+            search.index_batch(&batch)?;
+        }
+        if !batch.is_empty() || deleted {
+            search.commit()?;
+        }
+        Ok(())
+    }
+
     fn reindex_account_scope(&self, account_id: Option<&str>) -> CoreResult<()> {
         let Some(search) = &self.search else {
             return Ok(());
@@ -555,6 +615,7 @@ impl CoreRuntime {
         }
 
         let mut grouped_remote: BTreeMap<(String, Option<String>), Vec<String>> = BTreeMap::new();
+        let mut touched_accounts: Vec<String> = Vec::new();
         let mut account_id_hint: Option<String> = None;
 
         for id in message_ids {
@@ -562,6 +623,9 @@ impl CoreRuntime {
                 let acc_id = detail.summary.account_id.clone();
                 if account_id_hint.is_none() {
                     account_id_hint = Some(acc_id.clone());
+                }
+                if !touched_accounts.contains(&acc_id) {
+                    touched_accounts.push(acc_id.clone());
                 }
                 let folder_remote = self
                     .inner
@@ -623,29 +687,65 @@ impl CoreRuntime {
             other => other,
         };
 
-        let remote_mutation = match &resolved_mutation {
-            MessageMutation::MoveToFolder { folder_id } => {
-                let remote_target = self
-                    .inner
-                    .storage
-                    .get_folder(folder_id)
-                    .ok()
-                    .map(|f| f.remote_id)
-                    .unwrap_or_else(|| folder_id.clone());
-                MessageMutation::MoveToFolder {
-                    folder_id: remote_target,
+        let mut pending_batches: Vec<(String, Option<String>, Vec<String>, MessageMutation)> =
+            Vec::with_capacity(grouped_remote.len());
+        let mut flush_accounts: Vec<String> = Vec::new();
+        for ((acc_id, folder_remote), remote_ids) in grouped_remote {
+            let remote_mutation = match &resolved_mutation {
+                MessageMutation::MoveToFolder { folder_id } => {
+                    let remote_target = self
+                        .inner
+                        .storage
+                        .get_folder(folder_id)
+                        .ok()
+                        .map(|f| f.remote_id)
+                        .unwrap_or_else(|| folder_id.clone());
+                    MessageMutation::MoveToFolder {
+                        folder_id: remote_target,
+                    }
                 }
+                MessageMutation::Delete { permanent: false } => {
+                    let is_imap = self.inner.find_account(&acc_id).is_ok_and(|acc| {
+                        acc.auth_kind != AuthKind::OAuth2Pkce
+                            || matches!(
+                                acc.provider,
+                                ProviderKind::QQ
+                                    | ProviderKind::NetEase163
+                                    | ProviderKind::ICloud
+                                    | ProviderKind::CustomIMAP
+                            )
+                    });
+                    if is_imap {
+                        if let Ok(folders) = self.inner.storage.list_folders(&acc_id)
+                            && let Some(trash) = folders.iter().find(|f| f.role == FolderRole::Trash)
+                        {
+                            MessageMutation::MoveToFolder {
+                                folder_id: trash.remote_id.clone(),
+                            }
+                        } else {
+                            MessageMutation::Delete { permanent: false }
+                        }
+                    } else {
+                        MessageMutation::Delete { permanent: false }
+                    }
+                }
+                other => other.clone(),
+            };
+            if !flush_accounts.contains(&acc_id) {
+                flush_accounts.push(acc_id.clone());
             }
-            other => other.clone(),
-        };
+            pending_batches.push((acc_id, folder_remote, remote_ids, remote_mutation));
+        }
 
         let is_permanent_delete = matches!(
             resolved_mutation,
             MessageMutation::Delete { permanent: true }
         );
-        self.inner
-            .storage
-            .mutate_messages(message_ids, &resolved_mutation)?;
+        self.inner.storage.mutate_messages_and_enqueue_pending(
+            message_ids,
+            &resolved_mutation,
+            &pending_batches,
+        )?;
 
         if let Some(search) = &self.inner.search {
             let mut changed = false;
@@ -666,24 +766,20 @@ impl CoreRuntime {
             }
         }
 
-        for ((acc_id, folder_remote), remote_ids) in grouped_remote {
-            let _ = self.inner.storage.enqueue_pending_mutation(
-                &acc_id,
-                folder_remote.as_deref(),
-                &remote_ids,
-                &remote_mutation,
-            );
-            if let Some(creds) = self.inner.get_cached_credentials(&acc_id) {
-                let inner_bg = Arc::clone(&self.inner);
-                self.tokio_rt.spawn(async move {
-                    let _ = inner_bg
-                        .flush_pending_mutations_for_account(&acc_id, &creds)
-                        .await;
-                });
+        if let Ok(rt) = self.runtime_ref() {
+            for acc_id in flush_accounts {
+                if let Some(creds) = self.inner.get_cached_credentials(&acc_id) {
+                    let inner_bg = Arc::clone(&self.inner);
+                    rt.spawn(async move {
+                        let _ = inner_bg
+                            .flush_pending_mutations_for_account(&acc_id, &creds)
+                            .await;
+                    });
+                }
             }
         }
 
-        if let Some(acc_id) = account_id_hint {
+        for acc_id in touched_accounts {
             self.inner.push_event(CoreEvent::MessagesChanged {
                 account_id: acc_id,
                 folder_id: None,
@@ -724,16 +820,20 @@ impl CoreRuntime {
         let inner = Arc::clone(&self.inner);
         let acc_id = account_id.to_string();
         let initial_creds = credentials.clone();
-        self.tokio_rt.spawn(async move {
+        self.runtime_ref()?.spawn(async move {
             let mut backoff_secs: u64 = 2;
             while !*shutdown_rx.borrow() && !inner.is_shutting_down() {
                 let active_acc = match inner.find_account(&acc_id) {
                     Ok(a) if a.sync_enabled => a,
                     _ => break,
                 };
-                let active_creds = inner
+                let base_creds = inner
                     .get_cached_credentials(&acc_id)
                     .unwrap_or_else(|| initial_creds.clone());
+                let active_creds = inner
+                    .ensure_fresh_credentials(&active_acc, &base_creds, false)
+                    .await
+                    .unwrap_or(base_creds);
 
                 let (idle_tx, mut idle_rx) = mpsc::unbounded_channel::<CoreEvent>();
                 let inner_forward = Arc::clone(&inner);
@@ -770,6 +870,14 @@ impl CoreRuntime {
                 }
                 match res {
                     Ok(()) => backoff_secs = 2,
+                    Err(CoreError::Auth(msg)) => {
+                        inner.push_event(CoreEvent::SyncFailed {
+                            account_id: acc_id.clone(),
+                            error: msg,
+                            auth_expired: true,
+                        });
+                        break;
+                    }
                     Err(_) => {
                         tokio::select! {
                             _ = shutdown_rx.changed() => {
@@ -821,27 +929,45 @@ impl CoreRuntimeInner {
         creds: &CredentialPayload,
         force: bool,
     ) -> CoreResult<CredentialPayload> {
+        let oauth_lock = self.account_oauth_lock(&account.id);
+        let _oauth_guard = oauth_lock.lock().await;
+
+        let latest_creds = self
+            .get_cached_credentials(&account.id)
+            .unwrap_or_else(|| creds.clone());
         let CredentialPayload::OAuth2 {
+            access_token: latest_access,
             refresh_token: Some(rt),
             expires_at,
             scope,
-            ..
-        } = creds
+        } = &latest_creds
         else {
-            return Ok(creds.clone());
+            return Ok(latest_creds);
         };
         let Some(client_id) = account
             .oauth_client_id
             .as_deref()
             .filter(|s| !s.trim().is_empty())
         else {
-            return Ok(creds.clone());
+            return Ok(latest_creds);
         };
+
+        // If another concurrent caller already rotated the token while we waited for oauth_lock,
+        // return the newly refreshed token instead of refreshing the stale token again.
+        let caller_token = match creds {
+            CredentialPayload::OAuth2 { access_token, .. } => Some(access_token.as_str()),
+            _ => None,
+        };
+        let token_already_rotated = caller_token.is_some_and(|t| t != latest_access.as_str())
+            && expires_at.is_some_and(|dt| dt > Utc::now() + ChronoDuration::seconds(120));
+        if token_already_rotated {
+            return Ok(latest_creds);
+        }
 
         let needs_refresh = force
             || expires_at.is_some_and(|dt| dt <= Utc::now() + ChronoDuration::seconds(120));
         if !needs_refresh {
-            return Ok(creds.clone());
+            return Ok(latest_creds);
         }
 
         let token_url_override = account
@@ -886,6 +1012,15 @@ impl CoreRuntimeInner {
     ) -> CoreResult<FlushMutationsResult> {
         let lock = self.account_sync_lock(account_id);
         let _guard = lock.lock().await;
+        self.flush_pending_mutations_locked(account_id, initial_creds)
+            .await
+    }
+
+    async fn flush_pending_mutations_locked(
+        &self,
+        account_id: &str,
+        initial_creds: &CredentialPayload,
+    ) -> CoreResult<FlushMutationsResult> {
         let account = self.find_account(account_id)?;
         let items = self.storage.list_pending_mutations(account_id, 100)?;
         let mut flushed = 0u32;
@@ -942,12 +1077,35 @@ impl CoreRuntimeInner {
                     self.storage.delete_pending_mutation(item.id)?;
                     flushed += 1;
                 }
+                Err(err @ CoreError::Auth(_)) => {
+                    let _ = self
+                        .storage
+                        .record_pending_mutation_failure(item.id, &err.to_string());
+                    self.push_event(CoreEvent::SyncFailed {
+                        account_id: account_id.to_string(),
+                        error: err.to_string(),
+                        auth_expired: true,
+                    });
+                    // Keep mutation queued safely until user re-authenticates.
+                    break;
+                }
+                Err(err @ (CoreError::NotFound(_) | CoreError::Validation(_))) => {
+                    let _ = self
+                        .storage
+                        .record_pending_mutation_failure(item.id, &err.to_string());
+                    let _ = self.storage.delete_pending_mutation(item.id);
+                    continue;
+                }
                 Err(err) => {
                     let _ = self
                         .storage
                         .record_pending_mutation_failure(item.id, &err.to_string());
                     let next_attempts = item.attempts.saturating_add(1);
-                    if (!err.is_retryable() && next_attempts >= 5) || next_attempts >= 10 {
+                    if !err.is_retryable() && next_attempts >= 5 {
+                        let _ = self.storage.delete_pending_mutation(item.id);
+                        continue;
+                    }
+                    if next_attempts >= 10 {
                         let _ = self.storage.delete_pending_mutation(item.id);
                         continue;
                     }
@@ -966,24 +1124,39 @@ impl CoreRuntimeInner {
         credentials: &CredentialPayload,
         full_sync: bool,
     ) -> CoreResult<()> {
-        let _ = self
-            .flush_pending_mutations_for_account(account_id, credentials)
-            .await;
-
         let lock = self.account_sync_lock(account_id);
         let _sync_guard = lock.lock().await;
 
+        let _ = self
+            .flush_pending_mutations_locked(account_id, credentials)
+            .await;
+
         let account = self.find_account(account_id)?;
         let existing_folders = self.storage.list_folders(account_id)?;
+        let inbox_folder = existing_folders
+            .iter()
+            .find(|f| f.role == FolderRole::Inbox && f.sync_cursor.is_some())
+            .or_else(|| existing_folders.iter().find(|f| f.role == FolderRole::Inbox));
         let cursor = if full_sync {
             None
         } else {
-            existing_folders
-                .iter()
-                .find(|f| f.role == FolderRole::Inbox && f.sync_cursor.is_some())
+            inbox_folder
                 .and_then(|f| f.sync_cursor.clone())
                 .or_else(|| existing_folders.iter().find_map(|f| f.sync_cursor.clone()))
         };
+        let expected_uid_validity = if full_sync {
+            None
+        } else {
+            inbox_folder.and_then(|f| f.uid_validity)
+        };
+        let mut folder_cursors = HashMap::new();
+        if !full_sync {
+            for f in &existing_folders {
+                if let Some(c) = &f.sync_cursor {
+                    folder_cursors.insert(f.remote_id.clone(), c.clone());
+                }
+            }
+        }
 
         let phase = if full_sync || cursor.is_none() {
             SyncPhase::BodiesBackfill
@@ -999,6 +1172,8 @@ impl CoreRuntimeInner {
             } else {
                 None
             },
+            expected_uid_validity,
+            folder_cursors,
             ..SyncOptions::default()
         };
 
@@ -1221,7 +1396,7 @@ impl CoreRuntimeInner {
         }
 
         if !details.is_empty() {
-            self.storage.upsert_messages_batch(&details)?;
+            self.storage.upsert_messages_with_refcount(&details, true)?;
             if let Some(search) = &self.search {
                 search.index_batch(&details)?;
                 search.commit()?;
@@ -1229,18 +1404,18 @@ impl CoreRuntimeInner {
         }
 
         if !batch.deleted_remote_ids.is_empty() {
-            let delete_ids: Vec<String> = batch
-                .deleted_remote_ids
-                .iter()
-                .map(|rid| format!("{}::{}", account.id, rid))
-                .collect();
-            self.storage
-                .mutate_messages(&delete_ids, &MessageMutation::Delete { permanent: true })?;
-            if let Some(search) = &self.search {
-                for id in &delete_ids {
-                    search.delete_message(id)?;
+            let delete_ids = self
+                .storage
+                .list_message_ids_by_remote_ids(&account.id, &batch.deleted_remote_ids)?;
+            if !delete_ids.is_empty() {
+                self.storage
+                    .mutate_messages(&delete_ids, &MessageMutation::Delete { permanent: true })?;
+                if let Some(search) = &self.search {
+                    for id in &delete_ids {
+                        search.delete_message(id)?;
+                    }
+                    search.commit()?;
                 }
-                search.commit()?;
             }
         }
 
@@ -1254,11 +1429,22 @@ impl CoreRuntimeInner {
                     let _ = self.storage.update_folder_sync_cursor(
                         &inbox.id,
                         Some(next_cursor.as_str()),
-                        inbox.uid_validity,
+                        batch.uid_validity.or(inbox.uid_validity),
+                    );
+                }
+            }
+            for (sec_remote_id, sec_cursor) in &batch.folder_cursors {
+                if let Some(sec_folder) = folder_by_remote.get(sec_remote_id) {
+                    let _ = self.storage.update_folder_sync_cursor(
+                        &sec_folder.id,
+                        Some(sec_cursor.as_str()),
+                        sec_folder.uid_validity,
                     );
                 }
             }
         }
+
+        let _ = self.storage.recalculate_account_folder_counts(&account.id);
 
         if !changed_ids.is_empty() {
             self.push_event(CoreEvent::MessagesChanged {
@@ -1286,7 +1472,11 @@ impl CoreRuntimeInner {
         rules: &[RuleDefinition],
         folder_by_remote: &HashMap<String, Folder>,
     ) -> CoreResult<MessageDetail> {
-        let message_id = format!("{}::{}", account_id, fetched.remote_id);
+        let message_id = if fetched.uid.is_some() && !fetched.folder_remote_id.eq_ignore_ascii_case("INBOX") {
+            format!("{}::{}::{}", account_id, fetched.folder_remote_id, fetched.remote_id)
+        } else {
+            format!("{}::{}", account_id, fetched.remote_id)
+        };
         let parsed_mime = fetched
             .raw_rfc822
             .as_deref()
@@ -1300,7 +1490,7 @@ impl CoreRuntimeInner {
                 format!("Subject: {}\n\n{}\n{}", fetched.subject, text, html).into_bytes()
             }
         };
-        let raw_blake3_hash = self.storage.store_blob(&raw_bytes)?;
+        let raw_blake3_hash = self.storage.ensure_blob_exists(&raw_bytes)?;
 
         let mut attachments = Vec::new();
         let (
@@ -1320,7 +1510,7 @@ impl CoreRuntimeInner {
             headers,
         ) = if let Some(mime) = parsed_mime {
             for (idx, att) in mime.attachments.into_iter().enumerate() {
-                let hash = self.storage.store_blob(&att.bytes)?;
+                let hash = self.storage.ensure_blob_exists(&att.bytes)?;
                 attachments.push(AttachmentMeta {
                     id: format!("{message_id}::att::{idx}"),
                     message_id: message_id.clone(),

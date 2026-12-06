@@ -36,6 +36,7 @@ struct SchemaFields {
     message_id: Field,
     account_id: Field,
     folder_id: Field,
+    folder_text: Field,
     category: Field,
     is_read: Field,
     has_attachments: Field,
@@ -77,7 +78,18 @@ impl MailSearchIndex {
 
         let (schema, fields) = build_schema();
         let dir = MmapDirectory::open(&index_dir).map_err(|e| CoreError::Search(e.to_string()))?;
-        let index = Index::open_or_create(dir, schema).map_err(map_tantivy_err)?;
+        let index = match Index::open_or_create(dir, schema.clone()) {
+            Ok(idx) => idx,
+            Err(tantivy::TantivyError::SchemaError(_)) => {
+                // Schema evolved (e.g., folder_text added): recreate directory cleanly.
+                let _ = fs::remove_dir_all(&index_dir);
+                fs::create_dir_all(&index_dir).map_err(map_io_err)?;
+                let fresh_dir =
+                    MmapDirectory::open(&index_dir).map_err(|e| CoreError::Search(e.to_string()))?;
+                Index::open_or_create(fresh_dir, schema).map_err(map_tantivy_err)?
+            }
+            Err(e) => return Err(map_tantivy_err(e)),
+        };
 
         let tokenizer = JiebaTokenizer::new();
         index
@@ -114,15 +126,24 @@ impl MailSearchIndex {
         if messages.is_empty() {
             return Ok(0);
         }
+        let mut seen = std::collections::HashSet::with_capacity(messages.len());
+        let mut deduped: Vec<&MessageDetail> = Vec::with_capacity(messages.len());
+        for msg in messages.iter().rev() {
+            if seen.insert(msg.summary.id.as_str()) {
+                deduped.push(msg);
+            }
+        }
+        deduped.reverse();
+
         let writer = self
             .inner
             .writer
             .lock()
             .map_err(|_| CoreError::Search("index writer mutex poisoned".into()))?;
-        for msg in messages {
+        for msg in &deduped {
             add_or_replace_doc(&writer, self.inner.fields, msg)?;
         }
-        Ok(messages.len() as u64)
+        Ok(deduped.len() as u64)
     }
 
     /// Deletes all documents from the index and commits immediately.
@@ -262,10 +283,21 @@ impl MailSearchIndex {
                 Term::from_field_text(f.account_id, account_id),
                 IndexRecordOption::Basic,
             ))),
-            SearchFilter::Folder(folder_id) => Ok(Box::new(TermQuery::new(
-                Term::from_field_text(f.folder_id, folder_id),
-                IndexRecordOption::Basic,
-            ))),
+            SearchFilter::Folder(folder_val) => {
+                let exact: Box<dyn Query> = Box::new(TermQuery::new(
+                    Term::from_field_text(f.folder_id, folder_val),
+                    IndexRecordOption::Basic,
+                ));
+                let by_name = tokenized_field_and_query(
+                    f.folder_text,
+                    &self.inner.tokenizer,
+                    folder_val,
+                );
+                Ok(Box::new(BooleanQuery::new(vec![
+                    (Occur::Should, exact),
+                    (Occur::Should, by_name),
+                ])))
+            }
             SearchFilter::MessageType(cat) => Ok(Box::new(TermQuery::new(
                 Term::from_field_text(f.category, category_to_str(*cat)),
                 IndexRecordOption::Basic,
@@ -438,7 +470,7 @@ impl SearchEngine for MailSearchIndex {
                 if field_matches_any(&self.inner.tokenizer, &sender_text, &query_terms) {
                     matched_fields.push("from".to_string());
                 }
-                if !matched_fields.iter().any(|x| x == "body") {
+                if request.highlight && !matched_fields.iter().any(|x| x == "body") {
                     if let Some(body_str) = doc.get_first(f.body_text).and_then(|v| v.as_str()) {
                         if field_matches_any(&self.inner.tokenizer, body_str, &query_terms) {
                             matched_fields.push("body".to_string());
@@ -486,6 +518,7 @@ fn build_schema() -> (Schema, SchemaFields) {
     let message_id = builder.add_text_field("message_id", STRING);
     let account_id = builder.add_text_field("account_id", STRING);
     let folder_id = builder.add_text_field("folder_id", STRING);
+    let folder_text = builder.add_text_field("folder_text", jieba_indexed_only.clone());
     let category = builder.add_text_field("category", STRING);
     let is_read = builder.add_i64_field("is_read", INDEXED | FAST);
     let has_attachments = builder.add_i64_field("has_attachments", INDEXED | FAST);
@@ -502,6 +535,7 @@ fn build_schema() -> (Schema, SchemaFields) {
         message_id,
         account_id,
         folder_id,
+        folder_text,
         category,
         is_read,
         has_attachments,
@@ -598,10 +632,36 @@ fn build_document(fields: SchemaFields, msg: &MessageDetail) -> CoreResult<Tanti
         format!("{base_body}\n{}", extra_terms.join(" "))
     };
 
+    let folder_tail = s
+        .folder_id
+        .rsplit("::")
+        .next()
+        .unwrap_or(&s.folder_id);
+    let folder_role_alias = {
+        let lower = folder_tail.to_ascii_lowercase();
+        if lower == "inbox" {
+            "inbox"
+        } else if lower.contains("sent") || folder_tail.contains("已发送") {
+            "sent"
+        } else if lower.contains("draft") || folder_tail.contains("草稿") {
+            "drafts"
+        } else if lower.contains("trash") || lower.contains("deleted") || folder_tail.contains("已删除") {
+            "trash"
+        } else if lower.contains("spam") || lower.contains("junk") || folder_tail.contains("垃圾") {
+            "spam"
+        } else if lower.contains("archive") || folder_tail.contains("归档") {
+            "archive"
+        } else {
+            ""
+        }
+    };
+    let folder_text = format!("{} {} {}", s.folder_id, folder_tail, folder_role_alias);
+
     let mut doc = TantivyDocument::default();
     doc.add_text(fields.message_id, &s.id);
     doc.add_text(fields.account_id, &s.account_id);
     doc.add_text(fields.folder_id, &s.folder_id);
+    doc.add_text(fields.folder_text, &folder_text);
     doc.add_text(fields.category, category_to_str(s.category));
     doc.add_i64(fields.is_read, i64::from(s.is_read));
     doc.add_i64(fields.has_attachments, i64::from(s.has_attachments));

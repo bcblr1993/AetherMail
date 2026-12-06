@@ -863,3 +863,188 @@ fn ffi04_bidirectional_mutation_writeback_and_backfill_and_oauth_refresh() {
     assert_eq!(flush_off_res.remaining, 0);
     assert!(imap_commands.lock().unwrap().iter().any(|c| c.contains("UID STORE 2 +FLAGS.SILENT (\\Flagged)")));
 }
+
+#[test]
+fn ffi05_cross_folder_imap_isolation_resync_blob_invariance_auth_pause_and_rule_category() {
+    use std::sync::Mutex;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let reject_auth = Arc::new(Mutex::new(false));
+    let reject_srv = Arc::clone(&reject_auth);
+
+    // Mock IMAP with UID 1 in BOTH INBOX and Sent Messages
+    let imap_port = rt.block_on(async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                let rej = Arc::clone(&reject_srv);
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut br = BufReader::new(r);
+                    let _ = w.write_all(b"* OK Ready\r\n").await;
+                    let mut current_box = String::from("INBOX");
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if br.read_line(&mut line).await.unwrap_or(0) == 0 { break; }
+                        let trimmed = line.trim();
+                        let mut parts = trimmed.splitn(2, ' ');
+                        let tag = parts.next().unwrap_or("A0");
+                        let upper = parts.next().unwrap_or("").to_ascii_uppercase();
+                        if upper.starts_with("CAPABILITY") {
+                            let _ = w.write_all(format!("* CAPABILITY IMAP4rev1 UIDPLUS\r\n{tag} OK\r\n").as_bytes()).await;
+                        } else if upper.starts_with("LOGIN") {
+                            if *rej.lock().unwrap() {
+                                let _ = w.write_all(format!("{tag} NO [AUTHENTICATIONFAILED] Bad creds\r\n").as_bytes()).await;
+                            } else {
+                                let _ = w.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await;
+                            }
+                        } else if upper.starts_with("LIST") {
+                            let _ = w.write_all(
+                                format!(
+                                    "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
+                                     * LIST (\\HasNoChildren \\Sent) \"/\" \"Sent Messages\"\r\n\
+                                     {tag} OK\r\n"
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                        } else if upper.starts_with("SELECT") {
+                            if upper.contains("SENT") {
+                                current_box = "SENT".to_string();
+                            } else {
+                                current_box = "INBOX".to_string();
+                            }
+                            let _ = w.write_all(format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 10] ok\r\n{tag} OK\r\n").as_bytes()).await;
+                        } else if upper.starts_with("UID SEARCH") {
+                            if upper.contains("UID ") && upper.contains("2:*") {
+                                let _ = w.write_all(format!("* SEARCH\r\n{tag} OK\r\n").as_bytes()).await;
+                            } else {
+                                let _ = w.write_all(format!("* SEARCH 1\r\n{tag} OK\r\n").as_bytes()).await;
+                            }
+                        } else if upper.starts_with("UID FETCH") {
+                            let subj = if current_box == "SENT" { "Sent UID 1" } else { "Inbox UID 1" };
+                            let raw = format!("From: a@example.com\r\nSubject: {subj}\r\n\r\nHello {subj}\r\n");
+                            let hdr = format!("* 1 FETCH (UID 1 FLAGS () BODY[] {{{}}}\r\n", raw.len());
+                            let _ = w.write_all(hdr.as_bytes()).await;
+                            let _ = w.write_all(raw.as_bytes()).await;
+                            let _ = w.write_all(format!(")\r\n{tag} OK\r\n").as_bytes()).await;
+                        } else if upper.starts_with("LOGOUT") {
+                            let _ = w.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                            break;
+                        } else {
+                            let _ = w.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let guard = create_handle(tmp.path());
+    let now = Utc::now();
+
+    // Verify malformed RpcRequest preserves caller "id"
+    let bad_req = CString::new(r#"{"id":"keep-my-id","method":"unknown_method"}"#).unwrap();
+    let bad_ptr = unsafe { aether_invoke(guard.0, bad_req.as_ptr()) };
+    let bad_str = unsafe { CStr::from_ptr(bad_ptr) }.to_string_lossy().into_owned();
+    unsafe { aether_free_string(bad_ptr) };
+    let bad_resp: RpcResponse<serde_json::Value> = serde_json::from_str(&bad_str).unwrap();
+    assert_eq!(bad_resp.id, "keep-my-id");
+
+    let acc = AccountConfig {
+        id: "acc-iso".into(),
+        email: "u@qq.com".into(),
+        display_name: None,
+        provider: ProviderKind::QQ,
+        auth_kind: AuthKind::AppPassword,
+        imap: Some(aethermail_types::ServerEndpoint {
+            host: "127.0.0.1".into(),
+            port: imap_port,
+            tls: aethermail_types::TlsMode::Plaintext,
+        }),
+        smtp: None,
+        oauth_client_id: None,
+        api_base_url: None,
+        sync_enabled: true,
+        created_at: now,
+        updated_at: now,
+    };
+    let creds = CredentialPayload::Password { username: "u@qq.com".into(), secret: "ok".into() };
+    let _: RpcResponse<AccountConfig> = invoke_json(guard.0, "up", RpcCommand::UpsertAccount { account: acc });
+
+    // 1. Sync twice with full_sync=true -> both INBOX UID 1 and Sent UID 1 exist (no collision),
+    // and logical_blob_bytes does NOT double on second full sync!
+    let s1: RpcResponse<bool> = invoke_json(guard.0, "s1", RpcCommand::SyncAccount { account_id: "acc-iso".into(), credentials: creds.clone(), full_sync: true });
+    assert!(s1.ok);
+    let stats1: RpcResponse<StorageStats> = invoke_json(guard.0, "st1", RpcCommand::GetStorageStats);
+    let logical_1 = stats1.result.unwrap().logical_blob_bytes;
+
+    let s2: RpcResponse<bool> = invoke_json(guard.0, "s2", RpcCommand::SyncAccount { account_id: "acc-iso".into(), credentials: creds.clone(), full_sync: true });
+    assert!(s2.ok);
+    let stats2: RpcResponse<StorageStats> = invoke_json(guard.0, "st2", RpcCommand::GetStorageStats);
+    assert_eq!(stats2.result.unwrap().logical_blob_bytes, logical_1, "re-sync must not inflate blob ref_count");
+
+    let all_page: RpcResponse<MessagePage> = invoke_json(guard.0, "list-all", RpcCommand::ListMessages { query: ListMessagesQuery { account_id: Some("acc-iso".into()), limit: 20, ..Default::default() } });
+    let items = all_page.result.unwrap().items;
+    assert_eq!(items.len(), 2, "INBOX UID 1 and Sent UID 1 must both survive");
+
+    // 2. Rule backfill with SetCategory updates SQLite + Tantivy
+    let cat_rule = RuleDefinition {
+        id: "r-cat".into(),
+        name: "Mark Newsletter".into(),
+        enabled: true,
+        priority: 1,
+        account_id: Some("acc-iso".into()),
+        stop_processing: false,
+        condition: RuleConditionGroup {
+            op: LogicalOp::And,
+            predicates: vec![RulePredicate {
+                field: RuleField::Subject,
+                operator: RuleOperator::Contains,
+                value: "Inbox UID 1".into(),
+                case_sensitive: false,
+            }],
+            groups: vec![],
+        },
+        actions: vec![RuleAction::SetCategory { category: aethermail_types::MessageCategory::Newsletter }],
+        created_at: now,
+        updated_at: now,
+    };
+    let _: RpcResponse<RuleDefinition> = invoke_json(guard.0, "ur", RpcCommand::UpsertRule { rule: cat_rule });
+    let bf: RpcResponse<BackfillResult> = invoke_json(guard.0, "bf", RpcCommand::RunRuleBackfill {
+        request: BackfillRequest { rule_id: "r-cat".into(), account_id: Some("acc-iso".into()), batch_size: 10, dry_run: false },
+    });
+    assert_eq!(bf.result.unwrap().modified_count, 1);
+
+    let srch: RpcResponse<SearchResponse> = invoke_json(guard.0, "sr", RpcCommand::SearchMessages {
+        request: SearchRequest { query: "type:newsletter".into(), account_id: Some("acc-iso".into()), limit: 10, offset: 0, highlight: false },
+    });
+    assert_eq!(srch.result.unwrap().total_hits, 1);
+
+    // 3. Offline/Auth failure must NOT drop pending_mutations even after 6 failed flushes
+    *reject_auth.lock().unwrap() = true;
+    let inbox_id = items.iter().find(|m| m.subject == "Inbox UID 1").unwrap().id.clone();
+    let _: RpcResponse<bool> = invoke_json(guard.0, "m-auth", RpcCommand::MutateMessages {
+        message_ids: vec![inbox_id],
+        mutation: MessageMutation::MarkRead(true),
+    });
+    for i in 0..6 {
+        let fl: RpcResponse<aethermail_types::FlushMutationsResult> = invoke_json(guard.0, &format!("fl-{i}"), RpcCommand::FlushPendingMutations {
+            account_id: "acc-iso".into(),
+            credentials: creds.clone(),
+        });
+        assert_eq!(fl.result.unwrap().remaining, 1, "Auth failure must keep pending mutation queued");
+    }
+
+    // 4. DeleteAccount must clean up all blobs completely
+    let del: RpcResponse<bool> = invoke_json(guard.0, "del-acc", RpcCommand::DeleteAccount { account_id: "acc-iso".into() });
+    assert!(del.ok);
+    let stats_end: RpcResponse<StorageStats> = invoke_json(guard.0, "st-end", RpcCommand::GetStorageStats);
+    assert_eq!(stats_end.result.unwrap().unique_blob_count, 0);
+}

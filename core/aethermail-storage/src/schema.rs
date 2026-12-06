@@ -154,6 +154,12 @@ CREATE TABLE IF NOT EXISTS pending_mutations (
 
 CREATE INDEX IF NOT EXISTS idx_pending_mutations_account
     ON pending_mutations(account_id, id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_blobs_zero_ref
+    ON blobs(ref_count) WHERE ref_count <= 0;
+
+CREATE INDEX IF NOT EXISTS idx_messages_folder_uid
+    ON messages(folder_id, uid);
 "#;
 
 pub fn map_sqlite_err(err: rusqlite::Error) -> CoreError {
@@ -164,11 +170,12 @@ pub fn map_sqlite_err(err: rusqlite::Error) -> CoreError {
 pub fn configure_connection(conn: &Connection, read_only: bool) -> CoreResult<()> {
     conn.busy_timeout(std::time::Duration::from_millis(10_000))
         .map_err(map_sqlite_err)?;
-    let mut sql = String::from(
+    let cache_kib = if read_only { -4096 } else { -16384 };
+    let mut sql = format!(
         "PRAGMA foreign_keys = ON;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -16384;
-         PRAGMA mmap_size = 268435456;",
+         PRAGMA cache_size = {cache_kib};
+         PRAGMA mmap_size = 268435456;"
     );
     if read_only {
         sql.push_str("\nPRAGMA query_only = ON;");
@@ -218,6 +225,11 @@ pub fn run_migrations(conn: &Connection) -> CoreResult<u32> {
 
     apply_step(1, MIGRATION_V1)?;
     apply_step(CURRENT_SCHEMA_VERSION, MIGRATION_V2)?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_blobs_zero_ref ON blobs(ref_count) WHERE ref_count <= 0;
+         CREATE INDEX IF NOT EXISTS idx_messages_folder_uid ON messages(folder_id, uid);",
+    )
+    .map_err(map_sqlite_err)?;
 
     current_schema_version(conn)
 }

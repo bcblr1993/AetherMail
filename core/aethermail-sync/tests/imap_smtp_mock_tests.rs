@@ -969,7 +969,7 @@ async fn sy08_imap_backfill_before_uid_and_mutate_move_fallback() {
     assert!(cmds.iter().any(|c| c.contains("UID MOVE 2 \"Archive\"")));
     assert!(cmds.iter().any(|c| c.contains("UID COPY 2 \"Archive\"")));
     assert!(cmds.iter().any(|c| c.contains("UID STORE 2 +FLAGS.SILENT (\\Deleted)")));
-    assert!(cmds.iter().any(|c| c.ends_with("EXPUNGE")));
+    assert!(cmds.iter().any(|c| c.contains("EXPUNGE")));
 }
 
 #[tokio::test]
@@ -1010,4 +1010,206 @@ async fn sy09_imap_idle_keepalive_and_push_event() {
 
     assert!(got_push, "should receive IdlePush SyncCompleted after keepalive cycle");
     assert!(imap_state.lock().unwrap().idle_count >= 2, "IDLE should restart after keepalive DONE");
+}
+
+#[tokio::test]
+async fn sy10_imap_uidvalidity_reset_non_utf8_and_uidplus_absence_expunge() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cmds = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cmds_srv = Arc::clone(&cmds);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else { break };
+            let cmds_c = Arc::clone(&cmds_srv);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut br = BufReader::new(r);
+                let _ = w.write_all(b"* OK Ready\r\n").await;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if br.read_line(&mut line).await.unwrap_or(0) == 0 { break; }
+                    let trimmed = line.trim().to_string();
+                    cmds_c.lock().unwrap().push(trimmed.clone());
+                    let mut parts = trimmed.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("A0");
+                    let upper = parts.next().unwrap_or("").to_ascii_uppercase();
+                    if upper.starts_with("CAPABILITY") {
+                        // Intentionally omit UIDPLUS to test bare EXPUNGE fallback
+                        let _ = w.write_all(format!("* CAPABILITY IMAP4rev1\r\n{tag} OK\r\n").as_bytes()).await;
+                    } else if upper.starts_with("LOGIN") {
+                        let _ = w.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await;
+                    } else if upper.starts_with("LIST") {
+                        // Raw non-UTF8 GBK bytes in custom folder name
+                        let mut resp = b"* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n* LIST (\\HasNoChildren) \"/\" \"".to_vec();
+                        resp.extend_from_slice(&[0xD5, 0xCA, 0xB5, 0xA5]); // raw GBK
+                        resp.extend_from_slice(format!("\"\r\n{tag} OK\r\n").as_bytes());
+                        let _ = w.write_all(&resp).await;
+                    } else if upper.starts_with("SELECT") {
+                        let _ = w.write_all(format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 999] valid\r\n{tag} OK\r\n").as_bytes()).await;
+                    } else if upper.starts_with("UID SEARCH") {
+                        let _ = w.write_all(format!("* SEARCH 1\r\n{tag} OK\r\n").as_bytes()).await;
+                    } else if upper.starts_with("UID FETCH") {
+                        let body = b"From: a@b.com\r\nSubject: MultiLit\r\n\r\nBody\r\n";
+                        let _ = w.write_all(format!("* 1 FETCH (UID 1 FLAGS () BODY[] {{{}}}\r\n", body.len()).as_bytes()).await;
+                        let _ = w.write_all(body).await;
+                        let _ = w.write_all(format!(")\r\n{tag} OK\r\n").as_bytes()).await;
+                    } else if upper.starts_with("UID MOVE") {
+                        let _ = w.write_all(format!("{tag} NO unsupported\r\n").as_bytes()).await;
+                    } else if upper.starts_with("LOGOUT") {
+                        let _ = w.write_all(format!("{tag} OK BYE\r\n").as_bytes()).await;
+                        break;
+                    } else {
+                        let _ = w.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let coordinator = MailSyncCoordinator::new();
+    let account = imap_account(ProviderKind::CustomIMAP, port, 0);
+    let creds = CredentialPayload::Password { username: "u".into(), secret: "p".into() };
+
+    // expected_uid_validity=100 differs from server UIDVALIDITY=999 -> ignores uidnext:500 and fetches UID 1!
+    let out = coordinator
+        .sync_account_with_options(
+            &account,
+            &creds,
+            &SyncOptions {
+                cursor: Some("uidnext:500".to_string()),
+                expected_uid_validity: Some(100),
+                phase: SyncPhase::Incremental,
+                ..SyncOptions::default()
+            },
+            None,
+        )
+        .await
+        .expect("UIDVALIDITY reset sync should succeed despite raw GBK LIST");
+    assert_eq!(out.uid_validity, Some(999));
+    assert_eq!(out.fetched_messages.len(), 1);
+    assert_eq!(out.fetched_messages[0].uid, Some(1));
+
+    // Without UIDPLUS, Move fallback must emit bare EXPUNGE
+    coordinator
+        .mutate_remote_messages(
+            &account,
+            &creds,
+            Some("INBOX"),
+            &["1".to_string()],
+            &aethermail_types::MessageMutation::MoveToFolder {
+                folder_id: "Archive".to_string(),
+            },
+        )
+        .await
+        .expect("move fallback without UIDPLUS");
+    assert!(cmds.lock().unwrap().iter().any(|c| c.ends_with(" EXPUNGE")));
+}
+
+#[tokio::test]
+async fn sy11_smtp_bare_lf_5xx_no_retry_and_html_with_attachment_bcc() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let smtp_port = listener.local_addr().unwrap().port();
+    let mail_from_attempts = Arc::new(Mutex::new(0usize));
+    let mf_srv = Arc::clone(&mail_from_attempts);
+    let received_raw = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recv_srv = Arc::clone(&received_raw);
+    let reject_550 = Arc::new(Mutex::new(false));
+    let rej_srv = Arc::clone(&reject_550);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else { break };
+            let mf = Arc::clone(&mf_srv);
+            let rv = Arc::clone(&recv_srv);
+            let rj = Arc::clone(&rej_srv);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut br = BufReader::new(r);
+                let _ = w.write_all(b"220 mock.smtp\r\n").await;
+                let mut line = String::new();
+                let mut in_data = false;
+                let mut data = String::new();
+                loop {
+                    line.clear();
+                    if br.read_line(&mut line).await.unwrap_or(0) == 0 { break; }
+                    if in_data {
+                        if line == ".\r\n" {
+                            in_data = false;
+                            rv.lock().unwrap().push(data.clone());
+                            data.clear();
+                            // Bare 3-digit reply without trailing space!
+                            let _ = w.write_all(b"250\r\n").await;
+                        } else {
+                            data.push_str(&line);
+                        }
+                        continue;
+                    }
+                    let up = line.trim().to_ascii_uppercase();
+                    if up.starts_with("EHLO") {
+                        let _ = w.write_all(b"250 AUTH PLAIN\r\n").await;
+                    } else if up.starts_with("AUTH") {
+                        let _ = w.write_all(b"235 OK\r\n").await;
+                    } else if up.starts_with("MAIL FROM") {
+                        *mf.lock().unwrap() += 1;
+                        if *rj.lock().unwrap() {
+                            let _ = w.write_all(b"550 5.1.0 Sender rejected\r\n").await;
+                        } else {
+                            let _ = w.write_all(b"250 OK\r\n").await;
+                        }
+                    } else if up.starts_with("RCPT TO") {
+                        let _ = w.write_all(b"250 OK\r\n").await;
+                    } else if up == "DATA" {
+                        in_data = true;
+                        let _ = w.write_all(b"354 Go\r\n").await;
+                    } else if up == "QUIT" {
+                        let _ = w.write_all(b"221 Bye\r\n").await;
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let coordinator = MailSyncCoordinator::new();
+    let account = imap_account(ProviderKind::QQ, 0, smtp_port);
+    let creds = CredentialPayload::Password { username: "u@qq.com".into(), secret: "p".into() };
+    let compose = ComposeMessage {
+        account_id: account.id.clone(),
+        to: vec![EmailAddress { name: None, address: "to@example.com".into() }],
+        cc: vec![],
+        bcc: vec![EmailAddress { name: None, address: "bcc@example.com".into() }],
+        subject: "HTML + Att".into(),
+        text_body: Some("line1\n.dotted_line".into()),
+        html_body: Some("<p>Rich HTML</p>".into()),
+        in_reply_to: Some("<orig@example.com>".into()),
+        references: vec!["<ref1@example.com>".into()],
+        attachments: vec![ComposeAttachment {
+            filename: "a.bin".into(),
+            content_type: "application/octet-stream".into(),
+            data_base64: STANDARD.encode(vec![42u8; 120]),
+        }],
+    };
+
+    coordinator
+        .send_message_with_retry(&account, &creds, &compose, &RetryPolicy::default())
+        .await
+        .expect("SMTP bare-250 + bare-LF dot-stuff + HTML+att should succeed");
+    let raw_sent = received_raw.lock().unwrap()[0].clone();
+    assert!(raw_sent.contains("<p>Rich HTML</p>"));
+    assert!(raw_sent.contains("Bcc: bcc@example.com"));
+    assert!(raw_sent.contains("References: <ref1@example.com>"));
+    assert!(raw_sent.contains("..dotted_line\r\n"));
+
+    // Permanent 550 must NOT retry 4 times
+    *mail_from_attempts.lock().unwrap() = 0;
+    *reject_550.lock().unwrap() = true;
+    let err = coordinator
+        .send_message_with_retry(&account, &creds, &compose, &RetryPolicy { max_attempts: 4, initial_backoff_ms: 5, max_backoff_ms: 10 })
+        .await
+        .expect_err("550 must fail");
+    assert!(matches!(err, CoreError::Validation(_)));
+    assert_eq!(*mail_from_attempts.lock().unwrap(), 1);
 }

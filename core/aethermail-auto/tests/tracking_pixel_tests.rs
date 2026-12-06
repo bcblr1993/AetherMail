@@ -77,3 +77,12 @@ fn au02_strips_known_tracker_domains_like_mailtrack_and_mailchimp() {
     assert!(!clean.contains("sidekickopen"));
     assert!(clean.contains("images.unsplash.com/photo-123"));
 }
+
+#[test]
+fn au08_border_width_1px_is_not_mistaken_for_tracking_pixel() {
+    let processor = MailAutoProcessor::new();
+    let html = r#"<img src="https://cdn.example.com/banner.png" style="border-width: 1px; line-height: 1px;" width="600" height="200">"#;
+    let (clean, stripped_count) = processor.strip_tracking_pixels(html);
+    assert_eq!(stripped_count, 0);
+    assert!(clean.contains("banner.png"));
+}

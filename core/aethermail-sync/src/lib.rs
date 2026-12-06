@@ -7,6 +7,8 @@ pub mod scheduler;
 pub mod smtp;
 pub mod tls;
 
+use std::collections::HashMap;
+
 use aethermail_types::{
     AccountConfig, AuthKind, ComposeMessage, CoreEvent, CoreResult, CredentialPayload,
     EmailAddress, Folder, MessageMutation, OAuth2BeginResult, OAuth2TokenResult, ProviderKind,
@@ -46,6 +48,8 @@ pub struct SyncOptions {
     pub before_uid: Option<u32>,
     pub page_token: Option<String>,
     pub history_days: Option<u32>,
+    pub expected_uid_validity: Option<u32>,
+    pub folder_cursors: HashMap<String, String>,
     pub retry_policy: RetryPolicy,
 }
 
@@ -59,6 +63,8 @@ impl Default for SyncOptions {
             before_uid: None,
             page_token: None,
             history_days: None,
+            expected_uid_validity: None,
+            folder_cursors: HashMap::new(),
             retry_policy: RetryPolicy::default(),
         }
     }
@@ -100,6 +106,8 @@ pub struct SyncBatchOutcome {
     pub next_page_token: Option<String>,
     pub has_more_history: bool,
     pub total_remote_hint: Option<u32>,
+    pub uid_validity: Option<u32>,
+    pub folder_cursors: HashMap<String, String>,
 }
 
 /// Queued outgoing email awaiting retryable delivery.

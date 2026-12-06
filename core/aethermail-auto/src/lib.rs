@@ -31,6 +31,19 @@ impl MailAutoProcessor {
     {
         rules::run_backfill_with_progress(storage, request, on_progress)
     }
+
+    /// Retroactively executes a rule over stored messages, returning both result and modified IDs.
+    pub fn run_backfill_collecting_ids<F>(
+        &self,
+        storage: &dyn MailStorage,
+        request: &BackfillRequest,
+        on_progress: F,
+    ) -> CoreResult<(BackfillResult, Vec<String>)>
+    where
+        F: FnMut(CoreEvent),
+    {
+        rules::run_backfill_collecting_ids(storage, request, on_progress)
+    }
 }
 
 impl AutoProcessor for MailAutoProcessor {

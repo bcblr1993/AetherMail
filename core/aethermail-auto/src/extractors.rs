@@ -114,13 +114,23 @@ fn try_extract_otp(message: &MessageDetail, text: &str) -> Option<OtpExtraction>
     static CN_EN_OTP_RE: OnceLock<Regex> = OnceLock::new();
     let re = CN_EN_OTP_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:验证码|动态口令|校验码|安全码|一次性密码|verification\s+code|security\s+code|one-time\s+(?:verification\s+)?code|login\s+code|passcode|\botp\b)\s*(?:为|是|is|:|：|\s)*([A-Z0-9]{4,8})\b",
+            r"(?i)(?:验证码|动态口令|校验码|安全码|一次性密码|verification\s+code|security\s+code|one-time\s+(?:verification\s+)?code|login\s+code|passcode|\botp\b)\s*(?:为|是|is|:|：|\s)*[【\[「“]?\s*([A-Z0-9]{4,8})\s*[】\]」”]?\b",
+        )
+        .unwrap()
+    });
+    static BEFORE_KW_OTP_RE: OnceLock<Regex> = OnceLock::new();
+    let before_re = BEFORE_KW_OTP_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b([A-Z0-9]{4,8})\s+(?:is\s+your\s+(?:verification|security|login|one-time)\s+code|为您的?验证码|是您的?验证码)",
         )
         .unwrap()
     });
 
-    let caps = re.captures(text)?;
-    let code = caps.get(1)?.as_str().to_string();
+    let code = re
+        .captures(text)
+        .or_else(|| before_re.captures(text))
+        .and_then(|caps| caps.get(1))
+        .map(|m| m.as_str().to_string())?;
     // Must contain at least one digit so plain words like "valid" are never captured.
     if !code.bytes().any(|b| b.is_ascii_digit()) {
         return None;
@@ -152,20 +162,22 @@ fn try_extract_logistics(text: &str) -> Option<LogisticsExtraction> {
         return None;
     }
 
-    let patterns: &[(&str, &str, &str)] = &[
-        (r"\b(SF\d{10,15})\b", "顺丰速运", "SF"),
-        (r"\b(JD[A-Z0-9]{10,16})\b", "京东物流", "JD"),
-        (r"\b(ZTO\d{10,15})\b", "中通快递", "ZTO"),
-        (r"\b(YT\d{10,15})\b", "圆通速递", "YTO"),
-        (r"\b(STO\d{10,15})\b", "申通快递", "STO"),
-        (r"\b(E[A-Z]\d{9}[A-Z]{2})\b", "EMS", "EMS"),
-        (r"\b(CN\d{10,15})\b", "菜鸟裹裹", "CAINIAO"),
-        (r"\b(1Z[0-9A-Z]{16})\b", "UPS", "UPS"),
-    ];
+    static CARRIER_PATTERNS: OnceLock<Vec<(Regex, &'static str, &'static str)>> = OnceLock::new();
+    let patterns = CARRIER_PATTERNS.get_or_init(|| {
+        vec![
+            (Regex::new(r"\b(SF\d{10,15})\b").unwrap(), "顺丰速运", "SF"),
+            (Regex::new(r"\b(JD[A-Z0-9]{10,16})\b").unwrap(), "京东物流", "JD"),
+            (Regex::new(r"\b(ZTO\d{10,15})\b").unwrap(), "中通快递", "ZTO"),
+            (Regex::new(r"\b(YT\d{10,15})\b").unwrap(), "圆通速递", "YTO"),
+            (Regex::new(r"\b(STO\d{10,15})\b").unwrap(), "申通快递", "STO"),
+            (Regex::new(r"\b(E[A-Z]\d{9}[A-Z]{2})\b").unwrap(), "EMS", "EMS"),
+            (Regex::new(r"\b(CN\d{10,15})\b").unwrap(), "菜鸟裹裹", "CAINIAO"),
+            (Regex::new(r"\b(1Z[0-9A-Z]{16})\b").unwrap(), "UPS", "UPS"),
+        ]
+    });
 
     let mut matched: Option<(String, &str, &str)> = None;
-    for (pat, carrier, code) in patterns {
-        let re = Regex::new(pat).unwrap();
+    for (re, carrier, code) in patterns {
         if let Some(caps) = re.captures(text) {
             matched = Some((caps[1].to_string(), carrier, code));
             break;
@@ -175,7 +187,8 @@ fn try_extract_logistics(text: &str) -> Option<LogisticsExtraction> {
     // Fallback numeric tracking numbers when carrier is explicitly named
     if matched.is_none() {
         let lower = text.to_ascii_lowercase();
-        let num_re = Regex::new(r"\b(\d{12,15})\b").unwrap();
+        static NUM_RE: OnceLock<Regex> = OnceLock::new();
+        let num_re = NUM_RE.get_or_init(|| Regex::new(r"\b(\d{12,15})\b").unwrap());
         if let Some(caps) = num_re.captures(text) {
             if lower.contains("fedex") {
                 matched = Some((caps[1].to_string(), "FedEx", "FEDEX"));
@@ -261,12 +274,21 @@ fn try_extract_bill(message: &MessageDetail, text: &str) -> Option<BillExtractio
 
     static AMOUNT_RE: OnceLock<Regex> = OnceLock::new();
     let amount_re = AMOUNT_RE.get_or_init(|| {
-        Regex::new(r"(?i)([¥￥$€])\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)")
+        Regex::new(r"(?i)([¥￥$€]|RMB|CNY|USD|EUR|HKD)\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)")
             .unwrap()
     });
-    let caps = amount_re.captures(text)?;
-    let symbol = &caps[1];
-    let raw_num = caps[2].replace(',', "");
+    static YUAN_SUFFIX_RE: OnceLock<Regex> = OnceLock::new();
+    let yuan_re = YUAN_SUFFIX_RE.get_or_init(|| {
+        Regex::new(r"([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)\s*元")
+            .unwrap()
+    });
+    let (symbol, raw_num) = if let Some(caps) = amount_re.captures(text) {
+        (caps[1].to_string(), caps[2].replace(',', ""))
+    } else if let Some(caps) = yuan_re.captures(text) {
+        ("CNY".to_string(), caps[1].replace(',', ""))
+    } else {
+        return None;
+    };
     let formatted_amount = if raw_num.contains('.') {
         let mut p = raw_num.split('.');
         let i = p.next().unwrap_or("0");
@@ -281,10 +303,11 @@ fn try_extract_bill(message: &MessageDetail, text: &str) -> Option<BillExtractio
     };
     let amount_minor_units = parse_minor_units(&formatted_amount);
 
-    let currency = match symbol {
-        "¥" | "￥" => "CNY",
-        "$" => "USD",
-        "€" => "EUR",
+    let currency = match symbol.to_ascii_uppercase().as_str() {
+        "¥" | "￥" | "RMB" | "CNY" => "CNY",
+        "$" | "USD" => "USD",
+        "€" | "EUR" => "EUR",
+        "HKD" => "HKD",
         _ => "USD",
     }
     .to_string();

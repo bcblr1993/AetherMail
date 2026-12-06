@@ -79,6 +79,22 @@ public final class RulesViewModel {
         }
     }
 
+    public func updateRule(_ rule: RuleDefinition) async {
+        var updated = rule
+        updated.updatedAt = Date()
+        do {
+            let saved = try await coreClient.saveRule(updated)
+            if let idx = rules.firstIndex(where: { $0.id == saved.id }) {
+                rules[idx] = saved
+            } else {
+                rules.append(saved)
+            }
+            toastMessage = "已更新规则「\(saved.name)」"
+        } catch {
+            errorMessage = FriendlyErrorTranslator.translate(error).summary
+        }
+    }
+
     public func deleteRule(id: String) async {
         do {
             try await coreClient.deleteRule(ruleId: id)
@@ -87,6 +103,31 @@ public final class RulesViewModel {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    public func runAllEnabledBackfill() async {
+        let enabled = rules.filter(\.enabled)
+        guard !enabled.isEmpty else { return }
+        isBackfilling = true
+        backfillScannedCount = 0
+        backfillMatchedCount = 0
+        errorMessage = nil
+        defer { isBackfilling = false }
+
+        var totalModified: UInt64 = 0
+        for rule in enabled {
+            do {
+                let res = try await coreClient.runRuleBackfill(
+                    BackfillRequest(ruleId: rule.id, accountId: rule.accountId, batchSize: 500, dryRun: false)
+                )
+                lastBackfillResult = res
+                totalModified += res.modifiedCount
+            } catch {
+                errorMessage = FriendlyErrorTranslator.translate(error).summary
+                return
+            }
+        }
+        toastMessage = "补跑完成：共处理 \(totalModified) 封邮件"
     }
 
     public func triggerBackfill(ruleId: String, accountId: String? = nil, dryRun: Bool = false) async {

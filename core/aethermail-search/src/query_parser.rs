@@ -208,6 +208,11 @@ fn try_parse_filter(word: &str) -> CoreResult<Option<SearchFilter>> {
             let val = parse_bool(raw_val)?;
             SearchFilter::Unread(val)
         }
+        "is" => match raw_val.to_ascii_lowercase().as_str() {
+            "unread" => SearchFilter::Unread(true),
+            "read" => SearchFilter::Unread(false),
+            _ => return Ok(None),
+        },
         "type" => {
             let cat = match raw_val.to_ascii_lowercase().as_str() {
                 "otp" => MessageCategory::Otp,

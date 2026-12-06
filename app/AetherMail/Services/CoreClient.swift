@@ -417,17 +417,28 @@ public final class AetherCoreClient: CoreClientProtocol, Sendable {
         throw CoreClientError.rpcError(RpcError(code: .internalError, message: "Unknown RPC failure", retryable: false))
     }
 
+    private struct AnyIgnoredJSON: Codable, Sendable {
+        init() {}
+        init(from decoder: Decoder) throws {
+            _ = try? decoder.singleValueContainer()
+        }
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.singleValueContainer()
+            try c.encodeNil()
+        }
+    }
+
     private func invokeVoid(_ command: RpcCommand) async throws {
         let req = RpcRequest(command: command)
         let data = try await invokeRaw(req)
-        let envelope = try Self.decodeResponse(Bool.self, from: data)
+        let envelope = try Self.decodeResponse(AnyIgnoredJSON.self, from: data)
         if envelope.ok {
             return
         }
-        // Some void RPCs return null or object; decode generic error envelope cleanly
         if let err = envelope.error {
             throw CoreClientError.rpcError(err)
         }
+        throw CoreClientError.rpcError(RpcError(code: .internalError, message: "Unknown RPC failure", retryable: false))
     }
 
     public func ping() async throws -> PingResult {

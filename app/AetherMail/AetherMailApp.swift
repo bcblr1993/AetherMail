@@ -69,14 +69,16 @@ struct AetherMailApp: App {
             }
             CommandMenu("邮箱") {
                 Button("写新邮件") {
-                    appDelegate.controller.composeVM.open(accounts: appDelegate.controller.inboxVM.accounts)
+                    Task {
+                        await appDelegate.controller.composeVM.openRestoringDraft(accounts: appDelegate.controller.inboxVM.accounts)
+                    }
                 }
                 .keyboardShortcut("n", modifiers: .command)
 
                 Button("立即同步全部邮箱") {
                     Task { await appDelegate.controller.syncNow() }
                 }
-                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .keyboardShortcut("r", modifiers: [.command, .option])
 
                 Button("添加邮箱账号…") {
                     appDelegate.controller.showAddAccountModal = true

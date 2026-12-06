@@ -127,28 +127,61 @@ public final class ComposeViewModel {
         isPresented = true
     }
 
+    public func openRestoringDraft(accounts: [AccountConfig]) async {
+        open(accounts: accounts)
+        if let saved = await draftStorage.loadDraft(),
+           (!saved.toText.isEmpty || !saved.ccText.isEmpty || !saved.subject.isEmpty || !saved.bodyText.isEmpty || !saved.attachments.isEmpty) {
+            if accounts.contains(where: { $0.id == saved.accountId }) {
+                selectedAccountId = saved.accountId
+            }
+            toText = saved.toText
+            ccText = saved.ccText
+            subject = saved.subject
+            bodyText = saved.bodyText
+            attachments = saved.attachments
+            lastDraftSavedAt = saved.updatedAt
+            isDraftDirty = false
+        }
+    }
+
+    public func closeAndPreserveDraftIfNeeded() {
+        isPresented = false
+        let hasContent = !toText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !ccText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !subject.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !attachments.isEmpty
+        if isDraftDirty && hasContent && !isPendingUndoSend {
+            Task { await saveDraftNow() }
+        }
+    }
+
     public func openReply(to original: MessageDetail, accounts: [AccountConfig]) {
         open(accounts: accounts)
         if accounts.contains(where: { $0.id == original.summary.accountId }) {
             selectedAccountId = original.summary.accountId
         }
-        toText = original.summary.from.address
+        let targetAddr = original.replyTo.first?.address ?? original.summary.from.address
+        toText = targetAddr
         let origSubject = original.summary.subject
         subject = origSubject.lowercased().hasPrefix("re:") ? origSubject : "Re: \(origSubject)"
         inReplyTo = original.summary.messageIdHeader
         references = original.summary.messageIdHeader.map { [$0] } ?? []
-        let bodySource = original.textBody ?? original.summary.snippet
+        let bodySource = Self.quotedPlainText(from: original)
         bodyText = "\n\n---\nOn \(original.summary.receivedAt.formatted()), \(original.summary.from.address) wrote:\n\(bodySource)"
     }
 
     public func openReplyAll(to original: MessageDetail, accounts: [AccountConfig]) {
         openReply(to: original, accounts: accounts)
         let ownAddresses = Set(accounts.map { $0.email.lowercased() })
+        let replyTargetLower = (original.replyTo.first?.address ?? original.summary.from.address).lowercased()
         let extra = (original.summary.to + original.cc)
             .map(\.address)
             .filter { addr in
                 let lower = addr.lowercased()
-                return lower != original.summary.from.address.lowercased() && !ownAddresses.contains(lower)
+                return lower != original.summary.from.address.lowercased()
+                    && lower != replyTargetLower
+                    && !ownAddresses.contains(lower)
             }
         var seen = Set<String>()
         let unique = extra.filter { seen.insert($0.lowercased()).inserted }
@@ -165,8 +198,29 @@ public final class ComposeViewModel {
         subject = origSubject.lowercased().hasPrefix("fwd:") ? origSubject : "Fwd: \(origSubject)"
         inReplyTo = nil
         references = []
-        let bodySource = original.textBody ?? original.summary.snippet
+        let bodySource = Self.quotedPlainText(from: original)
         bodyText = "\n\n--- Forwarded Message ---\nFrom: \(original.summary.from.address)\nSubject: \(origSubject)\n\n\(bodySource)"
+    }
+
+    private static func quotedPlainText(from detail: MessageDetail) -> String {
+        if let text = detail.textBody, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return text
+        }
+        if let html = detail.sanitizedHtmlBody ?? detail.htmlBody,
+           !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let noStyle = html.replacingOccurrences(of: "(?is)<style\\b[^>]*>.*?</style>", with: "", options: .regularExpression)
+            let withBreaks = noStyle.replacingOccurrences(of: "(?i)<br\\s*/?>|</p>|</div>|</tr>|</li>", with: "\n", options: .regularExpression)
+            let stripped = withBreaks.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+                .replacingOccurrences(of: "&nbsp;", with: " ")
+                .replacingOccurrences(of: "&amp;", with: "&")
+                .replacingOccurrences(of: "&lt;", with: "<")
+                .replacingOccurrences(of: "&gt;", with: ">")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !stripped.isEmpty {
+                return stripped
+            }
+        }
+        return detail.summary.snippet
     }
 
     public func selectAccount(id: String) {
@@ -224,8 +278,12 @@ public final class ComposeViewModel {
             return "请选择发件邮箱账号"
         }
         let recipients = parseAddresses(toText)
-        if recipients.isEmpty || recipients.contains(where: { !$0.address.contains("@") }) {
+        if recipients.isEmpty || recipients.contains(where: { !EmailProviderDetector.isValidEmail($0.address) }) {
             return "请输入有效的收件人邮箱地址"
+        }
+        let ccRecipients = parseAddresses(ccText)
+        if ccRecipients.contains(where: { !EmailProviderDetector.isValidEmail($0.address) }) {
+            return "请输入有效的抄送邮箱地址"
         }
         return nil
     }
@@ -245,6 +303,7 @@ public final class ComposeViewModel {
         undoRemainingSeconds = undoDelaySeconds
 
         let accountId = selectedAccountId
+        let accountProvider = availableAccounts.first(where: { $0.id == accountId })?.provider ?? .customImap
         let compose = ComposeMessage(
             accountId: accountId,
             to: parseAddresses(toText),
@@ -262,6 +321,7 @@ public final class ComposeViewModel {
 
         undoTask = Task { [weak self] in
             guard let self else { return }
+            await self.saveDraftNow()
             for step in 0..<ticks {
                 try? await Task.sleep(nanoseconds: interval)
                 if Task.isCancelled { return }
@@ -279,7 +339,8 @@ public final class ComposeViewModel {
             } catch {
                 self.isPendingUndoSend = false
                 self.undoRemainingSeconds = 0
-                self.errorMessage = error.localizedDescription
+                self.errorMessage = FriendlyErrorTranslator.translate(error, provider: accountProvider).summary
+                self.isPresented = true
             }
         }
     }
@@ -296,6 +357,16 @@ public final class ComposeViewModel {
             .split(whereSeparator: { $0 == "," || $0 == ";" })
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-            .map { EmailAddress(address: $0) }
+            .map { token in
+                if let lt = token.lastIndex(of: "<"),
+                   let gt = token.lastIndex(of: ">"),
+                   lt < gt {
+                    let namePart = token[..<lt].trimmingCharacters(in: .whitespacesAndNewlines)
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                    let addrPart = token[token.index(after: lt)..<gt].trimmingCharacters(in: .whitespacesAndNewlines)
+                    return EmailAddress(name: namePart.isEmpty ? nil : namePart, address: addrPart)
+                }
+                return EmailAddress(address: token)
+            }
     }
 }

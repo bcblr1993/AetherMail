@@ -595,3 +595,36 @@ fn au06_rule_engine_throughput_exceeds_2000_msgs_per_sec() {
         "rule engine throughput {throughput:.1} msgs/s below 2,000 msgs/s target"
     );
 }
+
+#[test]
+fn au08_empty_condition_group_does_not_match_all_messages() {
+    let processor = MailAutoProcessor::new();
+    let now = Utc::now();
+    let empty_rule = RuleDefinition {
+        id: "rule-empty".to_string(),
+        name: "Empty".to_string(),
+        enabled: true,
+        priority: 1,
+        account_id: None,
+        stop_processing: false,
+        condition: RuleConditionGroup {
+            op: LogicalOp::And,
+            predicates: vec![],
+            groups: vec![],
+        },
+        actions: vec![RuleAction::Star],
+        created_at: now,
+        updated_at: now,
+    };
+    let msg = sample_message(
+        "m-any",
+        "acc-1",
+        "anyone@example.com",
+        "Hello",
+        "Body",
+        MessageCategory::Normal,
+        false,
+    );
+    let actions = processor.evaluate_rules(&[empty_rule], &msg);
+    assert!(actions.is_empty(), "empty AND condition group must not match");
+}

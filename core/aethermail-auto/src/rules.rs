@@ -87,6 +87,9 @@ fn compiled_regex(pattern: &str, case_sensitive: bool) -> Option<Regex> {
     };
     let re = Regex::new(&full_pat).ok()?;
     if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 512 {
+            guard.clear();
+        }
         guard.insert(key, re.clone());
     }
     Some(re)
@@ -192,6 +195,9 @@ fn eval_predicate(pred: &RulePredicate, msg: &MessageDetail) -> bool {
 }
 
 fn eval_group(group: &RuleConditionGroup, msg: &MessageDetail) -> bool {
+    if group.predicates.is_empty() && group.groups.is_empty() {
+        return false;
+    }
     match group.op {
         LogicalOp::And => {
             group.predicates.iter().all(|p| eval_predicate(p, msg))
@@ -233,109 +239,163 @@ pub fn evaluate_rules(rules: &[RuleDefinition], message: &MessageDetail) -> Vec<
     collected
 }
 
-fn resolve_target_folder_id(
+fn resolve_target_folder_id_cached(
     storage: &dyn MailStorage,
+    folder_cache: &mut HashMap<String, Vec<aethermail_types::Folder>>,
     account_id: &str,
     role: Option<FolderRole>,
     name: Option<&str>,
-) -> String {
-    if let Ok(folders) = storage.list_folders(account_id) {
+) -> Option<String> {
+    if !folder_cache.contains_key(account_id)
+        && let Ok(folders) = storage.list_folders(account_id)
+    {
+        folder_cache.insert(account_id.to_string(), folders);
+    }
+    if let Some(folders) = folder_cache.get(account_id) {
         if let Some(r) = role {
             if let Some(f) = folders.iter().find(|f| f.role == r) {
-                return f.id.clone();
+                return Some(f.id.clone());
             }
         }
         if let Some(n) = name {
             if let Some(f) = folders.iter().find(|f| f.name.eq_ignore_ascii_case(n)) {
-                return f.id.clone();
+                return Some(f.id.clone());
             }
         }
     }
-    if let Some(n) = name {
-        return n.to_string();
-    }
-    match role {
-        Some(FolderRole::Archive) => "archive".to_string(),
-        Some(FolderRole::Trash) => "trash".to_string(),
-        Some(FolderRole::Spam) => "spam".to_string(),
-        Some(FolderRole::Sent) => "sent".to_string(),
-        Some(FolderRole::Drafts) => "drafts".to_string(),
-        _ => "inbox".to_string(),
-    }
+    name.map(str::to_string)
 }
 
-fn apply_actions_idempotent(
+fn apply_actions_batched(
     storage: &dyn MailStorage,
-    detail: &MessageDetail,
+    matched_details: &[MessageDetail],
     actions: &[RuleAction],
-) -> CoreResult<bool> {
-    let mut modified = false;
-    let id_slice = [detail.summary.id.clone()];
+    folder_cache: &mut HashMap<String, Vec<aethermail_types::Folder>>,
+) -> CoreResult<Vec<String>> {
+    use std::collections::HashSet;
+    let mut modified_ids: HashSet<String> = HashSet::new();
 
     for action in actions {
         match action {
             RuleAction::MarkRead => {
-                if !detail.summary.is_read {
-                    modified |= storage.mutate_messages(&id_slice, &MessageMutation::MarkRead(true))? > 0;
+                let ids: Vec<String> = matched_details
+                    .iter()
+                    .filter(|d| !d.summary.is_read)
+                    .map(|d| d.summary.id.clone())
+                    .collect();
+                if !ids.is_empty() && storage.mutate_messages(&ids, &MessageMutation::MarkRead(true))? > 0 {
+                    modified_ids.extend(ids);
                 }
             }
             RuleAction::Star => {
-                if !detail.summary.is_starred {
-                    modified |=
-                        storage.mutate_messages(&id_slice, &MessageMutation::MarkStarred(true))? > 0;
+                let ids: Vec<String> = matched_details
+                    .iter()
+                    .filter(|d| !d.summary.is_starred)
+                    .map(|d| d.summary.id.clone())
+                    .collect();
+                if !ids.is_empty() && storage.mutate_messages(&ids, &MessageMutation::MarkStarred(true))? > 0 {
+                    modified_ids.extend(ids);
                 }
             }
             RuleAction::AddLabel { label } => {
-                if !detail.summary.labels.contains(label) {
-                    modified |= storage
-                        .mutate_messages(&id_slice, &MessageMutation::AddLabel(label.clone()))?
-                        > 0;
+                let ids: Vec<String> = matched_details
+                    .iter()
+                    .filter(|d| !d.summary.labels.contains(label))
+                    .map(|d| d.summary.id.clone())
+                    .collect();
+                if !ids.is_empty()
+                    && storage.mutate_messages(&ids, &MessageMutation::AddLabel(label.clone()))? > 0
+                {
+                    modified_ids.extend(ids);
                 }
             }
             RuleAction::MoveToFolder {
                 folder_role,
                 folder_name,
             } => {
-                let target = resolve_target_folder_id(
-                    storage,
-                    &detail.summary.account_id,
-                    *folder_role,
-                    folder_name.as_deref(),
-                );
-                if detail.summary.folder_id != target {
-                    modified |= storage.mutate_messages(
-                        &id_slice,
+                let mut by_target: HashMap<String, Vec<String>> = HashMap::new();
+                for d in matched_details {
+                    if let Some(target) = resolve_target_folder_id_cached(
+                        storage,
+                        folder_cache,
+                        &d.summary.account_id,
+                        *folder_role,
+                        folder_name.as_deref(),
+                    ) && d.summary.folder_id != target
+                    {
+                        by_target.entry(target).or_default().push(d.summary.id.clone());
+                    }
+                }
+                for (target, ids) in by_target {
+                    if storage.mutate_messages(
+                        &ids,
                         &MessageMutation::MoveToFolder { folder_id: target },
-                    )? > 0;
+                    )? > 0
+                    {
+                        modified_ids.extend(ids);
+                    }
                 }
             }
             RuleAction::MarkSpam => {
-                let target = resolve_target_folder_id(
-                    storage,
-                    &detail.summary.account_id,
-                    Some(FolderRole::Spam),
-                    None,
-                );
-                if detail.summary.folder_id != target {
-                    modified |= storage.mutate_messages(
-                        &id_slice,
+                let mut by_target: HashMap<String, Vec<String>> = HashMap::new();
+                for d in matched_details {
+                    if let Some(target) = resolve_target_folder_id_cached(
+                        storage,
+                        folder_cache,
+                        &d.summary.account_id,
+                        Some(FolderRole::Spam),
+                        None,
+                    ) && d.summary.folder_id != target
+                    {
+                        by_target.entry(target).or_default().push(d.summary.id.clone());
+                    }
+                }
+                for (target, ids) in by_target {
+                    if storage.mutate_messages(
+                        &ids,
                         &MessageMutation::MoveToFolder { folder_id: target },
-                    )? > 0;
+                    )? > 0
+                    {
+                        modified_ids.extend(ids);
+                    }
                 }
             }
-            RuleAction::SetCategory { .. } | RuleAction::SkipNotification => {}
+            RuleAction::SetCategory { category } => {
+                let ids: Vec<String> = matched_details
+                    .iter()
+                    .filter(|d| d.summary.category != *category)
+                    .map(|d| d.summary.id.clone())
+                    .collect();
+                if !ids.is_empty() && storage.set_message_category(&ids, *category)? > 0 {
+                    modified_ids.extend(ids);
+                }
+            }
+            RuleAction::SkipNotification => {}
         }
     }
 
-    Ok(modified)
+    Ok(modified_ids.into_iter().collect())
 }
 
 /// Executes a single rule over existing messages in storage with progress reporting.
 pub fn run_backfill_with_progress<F>(
     storage: &dyn MailStorage,
     request: &BackfillRequest,
-    mut on_progress: F,
+    on_progress: F,
 ) -> CoreResult<BackfillResult>
+where
+    F: FnMut(CoreEvent),
+{
+    let (result, _) = run_backfill_collecting_ids(storage, request, on_progress)?;
+    Ok(result)
+}
+
+/// Executes a single rule over existing messages, returning both summary and modified message IDs.
+pub fn run_backfill_collecting_ids<F>(
+    storage: &dyn MailStorage,
+    request: &BackfillRequest,
+    mut on_progress: F,
+) -> CoreResult<(BackfillResult, Vec<String>)>
 where
     F: FnMut(CoreEvent),
 {
@@ -350,7 +410,9 @@ where
     let mut cursor: Option<PageCursor> = None;
     let mut scanned_count = 0u64;
     let mut matched_count = 0u64;
-    let mut modified_count = 0u64;
+    let mut all_modified_ids: Vec<String> = Vec::new();
+    let mut seen_modified = std::collections::HashSet::new();
+    let mut folder_cache: HashMap<String, Vec<aethermail_types::Folder>> = HashMap::new();
 
     loop {
         let page = storage.list_messages(&ListMessagesQuery {
@@ -368,13 +430,24 @@ where
             break;
         }
 
+        let mut page_matched: Vec<MessageDetail> = Vec::new();
         for summary in &page.items {
             scanned_count += 1;
             let detail = storage.get_message(&summary.id)?;
             if eval_group(&rule.condition, &detail) {
                 matched_count += 1;
-                if !request.dry_run && apply_actions_idempotent(storage, &detail, &rule.actions)? {
-                    modified_count += 1;
+                if !request.dry_run {
+                    page_matched.push(detail);
+                }
+            }
+        }
+
+        if !request.dry_run && !page_matched.is_empty() {
+            let page_modified =
+                apply_actions_batched(storage, &page_matched, &rule.actions, &mut folder_cache)?;
+            for id in page_modified {
+                if seen_modified.insert(id.clone()) {
+                    all_modified_ids.push(id);
                 }
             }
         }
@@ -399,11 +472,14 @@ where
         done: true,
     });
 
-    Ok(BackfillResult {
-        rule_id: request.rule_id.clone(),
-        scanned_count,
-        matched_count,
-        modified_count,
-        dry_run: request.dry_run,
-    })
+    Ok((
+        BackfillResult {
+            rule_id: request.rule_id.clone(),
+            scanned_count,
+            matched_count,
+            modified_count: all_modified_ids.len() as u64,
+            dry_run: request.dry_run,
+        },
+        all_modified_ids,
+    ))
 }

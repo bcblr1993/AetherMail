@@ -20,46 +20,116 @@ pub fn blob_path(blobs_dir: &Path, blake3_hash: &str) -> CoreResult<PathBuf> {
     Ok(blobs_dir.join(shard).join(format!("{blake3_hash}.zst")))
 }
 
-/// Stores compressed bytes in content-addressed Zstd + BLAKE3 storage, incrementing ref_count on duplicates.
-pub fn store_blob(conn: &Connection, blobs_dir: &Path, bytes: &[u8]) -> CoreResult<String> {
+pub struct PreparedBlob {
+    pub hash: String,
+    pub dest: PathBuf,
+    pub raw_size: i64,
+    pub tmp_path: Option<PathBuf>,
+    pub physical_size: i64,
+}
+
+impl Drop for PreparedBlob {
+    fn drop(&mut self) {
+        if let Some(tmp) = self.tmp_path.take() {
+            let _ = fs::remove_file(tmp);
+        }
+    }
+}
+
+/// Compresses and stages a blob temp file outside of SQLite locks/transactions.
+pub fn prepare_blob(blobs_dir: &Path, bytes: &[u8]) -> CoreResult<PreparedBlob> {
     let hash = blake3::hash(bytes).to_hex().to_string();
-    let path = blob_path(blobs_dir, &hash)?;
+    let dest = blob_path(blobs_dir, &hash)?;
     let raw_size = bytes.len() as i64;
 
+    if dest.exists() {
+        let physical_size = fs::metadata(&dest).map(|m| m.len() as i64).unwrap_or(0);
+        return Ok(PreparedBlob {
+            hash,
+            dest,
+            raw_size,
+            tmp_path: None,
+            physical_size,
+        });
+    }
+
+    let (tmp_path, physical_len) = write_zstd_temp(&dest, bytes)?;
+    Ok(PreparedBlob {
+        hash,
+        dest,
+        raw_size,
+        tmp_path: Some(tmp_path),
+        physical_size: physical_len as i64,
+    })
+}
+
+/// Commits a prepared blob to disk and SQLite, incrementing `ref_count` when `increment_ref` is true.
+pub fn commit_prepared_blob(
+    conn: &Connection,
+    mut prepared: PreparedBlob,
+    bytes_fallback: Option<&[u8]>,
+    increment_ref: bool,
+) -> CoreResult<String> {
     let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
     let existing: Option<(i64, i64)> = tx
         .query_row(
             "SELECT ref_count, physical_size FROM blobs WHERE blake3_hash = ?1",
-            [&hash],
+            [&prepared.hash],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(map_sqlite_err)?;
 
     if let Some((_ref_count, _phys)) = existing {
-        if !path.exists() {
-            write_zstd_atomic(&path, bytes)?;
+        if !prepared.dest.exists() {
+            if let Some(tmp) = prepared.tmp_path.take() {
+                fs::rename(&tmp, &prepared.dest).map_err(|e| CoreError::Storage(e.to_string()))?;
+            } else if let Some(raw) = bytes_fallback {
+                write_zstd_atomic(&prepared.dest, raw)?;
+            }
         }
-        tx.execute(
-            "UPDATE blobs SET ref_count = ref_count + 1 WHERE blake3_hash = ?1",
-            [&hash],
-        )
-        .map_err(map_sqlite_err)?;
+        if increment_ref {
+            tx.execute(
+                "UPDATE blobs SET ref_count = ref_count + 1 WHERE blake3_hash = ?1",
+                [&prepared.hash],
+            )
+            .map_err(map_sqlite_err)?;
+        }
     } else {
-        let physical_size = write_zstd_atomic(&path, bytes)? as i64;
+        if !prepared.dest.exists() {
+            if let Some(tmp) = prepared.tmp_path.take() {
+                fs::rename(&tmp, &prepared.dest).map_err(|e| CoreError::Storage(e.to_string()))?;
+            } else if let Some(raw) = bytes_fallback {
+                prepared.physical_size = write_zstd_atomic(&prepared.dest, raw)? as i64;
+            }
+        }
+        let initial_refs = if increment_ref { 1i64 } else { 0i64 };
         let now_ms = chrono::Utc::now().timestamp_millis();
         tx.execute(
             "INSERT INTO blobs (blake3_hash, raw_size, physical_size, ref_count, created_at_ms)
-             VALUES (?1, ?2, ?3, 1, ?4)",
-            params![hash, raw_size, physical_size, now_ms],
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                prepared.hash,
+                prepared.raw_size,
+                prepared.physical_size,
+                initial_refs,
+                now_ms
+            ],
         )
         .map_err(map_sqlite_err)?;
     }
     tx.commit().map_err(map_sqlite_err)?;
-    Ok(hash)
+    Ok(prepared.hash.clone())
 }
 
-fn write_zstd_atomic(dest: &Path, bytes: &[u8]) -> CoreResult<usize> {
+/// Stores compressed bytes in content-addressed Zstd + BLAKE3 storage, incrementing ref_count on duplicates.
+#[allow(dead_code)]
+pub fn store_blob(conn: &Connection, blobs_dir: &Path, bytes: &[u8]) -> CoreResult<String> {
+    let prepared = prepare_blob(blobs_dir, bytes)?;
+    commit_prepared_blob(conn, prepared, Some(bytes), true)
+}
+
+fn write_zstd_temp(dest: &Path, bytes: &[u8]) -> CoreResult<(PathBuf, usize)> {
     let parent = dest
         .parent()
         .ok_or_else(|| CoreError::Storage("blob path missing parent".into()))?;
@@ -82,6 +152,11 @@ fn write_zstd_atomic(dest: &Path, bytes: &[u8]) -> CoreResult<usize> {
         file.sync_all()
             .map_err(|e| CoreError::Storage(e.to_string()))?;
     }
+    Ok((tmp_path, physical_len))
+}
+
+fn write_zstd_atomic(dest: &Path, bytes: &[u8]) -> CoreResult<usize> {
+    let (tmp_path, physical_len) = write_zstd_temp(dest, bytes)?;
     fs::rename(&tmp_path, dest).map_err(|e| CoreError::Storage(e.to_string()))?;
     Ok(physical_len)
 }
@@ -177,6 +252,16 @@ pub fn release_blob(conn: &Connection, blake3_hash: &str) -> CoreResult<u64> {
 pub fn decrement_blob_if_exists(conn: &Connection, blake3_hash: &str) -> CoreResult<()> {
     conn.execute(
         "UPDATE blobs SET ref_count = MAX(ref_count - 1, 0) WHERE blake3_hash = ?1",
+        [blake3_hash],
+    )
+    .map_err(map_sqlite_err)?;
+    Ok(())
+}
+
+/// Increments blob reference count if the blob exists.
+pub fn increment_blob_if_exists(conn: &Connection, blake3_hash: &str) -> CoreResult<()> {
+    conn.execute(
+        "UPDATE blobs SET ref_count = ref_count + 1 WHERE blake3_hash = ?1",
         [blake3_hash],
     )
     .map_err(map_sqlite_err)?;

@@ -323,6 +323,50 @@ fn au04_extracts_cn_and_en_bills_and_electronic_invoices() {
 }
 
 #[test]
+fn au08_otp_brackets_and_before_keyword_and_bill_cny_rmb_yuan() {
+    let processor = MailAutoProcessor::new();
+
+    let bracket_otp = make_message(
+        "登录验证",
+        Some("TestApp"),
+        "noreply@testapp.cn",
+        "您的验证码为【654321】，5分钟内有效。",
+        vec![],
+    );
+    match processor.extract(&bracket_otp).expect("bracket OTP").data {
+        ExtractionData::Otp(o) => assert_eq!(o.code, "654321"),
+        other => panic!("expected Otp, got {other:?}"),
+    }
+
+    let before_otp = make_message(
+        "Security code",
+        Some("Cloud"),
+        "no-reply@cloud.example",
+        "987654 is your verification code for signing in.",
+        vec![],
+    );
+    match processor.extract(&before_otp).expect("before-keyword OTP").data {
+        ExtractionData::Otp(o) => assert_eq!(o.code, "987654"),
+        other => panic!("expected Otp, got {other:?}"),
+    }
+
+    let rmb_bill = make_message(
+        "月度消费账单",
+        Some("CloudService"),
+        "billing@cloud.cn",
+        "本期应还金额 RMB 256.50，请及时处理。",
+        vec![],
+    );
+    match processor.extract(&rmb_bill).expect("RMB bill").data {
+        ExtractionData::Bill(b) => {
+            assert_eq!(b.currency, "CNY");
+            assert_eq!(b.amount, "256.50");
+        }
+        other => panic!("expected Bill, got {other:?}"),
+    }
+}
+
+#[test]
 fn au05_extracts_logistics_for_sf_jd_zto_yto_sto_ems_cainiao_ups_fedex() {
     let processor = MailAutoProcessor::new();
 

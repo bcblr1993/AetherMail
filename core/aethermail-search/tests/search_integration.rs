@@ -560,3 +560,50 @@ fn sr05_html_only_body_and_attachment_filenames_are_searchable() {
         "CSS inside <style> tags must not pollute search index"
     );
 }
+
+#[test]
+fn sr06_subdomain_from_search_and_is_unread_and_folder_name() {
+    let dir = TestDir::new("sr06-subdomain-is-unread");
+    let index = MailSearchIndex::open(dir.path()).expect("open search index");
+    let now = Utc::now();
+
+    let mut m_cmb = make_msg(
+        "m-cmb-sub",
+        "acc-qq",
+        Some("招商银行信用卡"),
+        "ccsvc@message.cmbchina.com",
+        "user@qq.com",
+        "招商银行电子账单",
+        "账单明细",
+        now,
+        MessageCategory::Bill,
+        false,
+        false,
+    );
+    m_cmb.summary.folder_id = "acc-qq::INBOX".to_string();
+
+    let mut m_sent = make_msg(
+        "m-sent-read",
+        "acc-qq",
+        Some("Me"),
+        "user@qq.com",
+        "boss@company.com",
+        "Weekly Report",
+        "Submitted",
+        now - Duration::minutes(5),
+        MessageCategory::Normal,
+        true,
+        false,
+    );
+    m_sent.summary.folder_id = "acc-qq::Sent Messages".to_string();
+
+    index.index_batch(&[m_cmb, m_sent]).expect("index batch");
+    index.commit().expect("commit");
+
+    assert_eq!(search_simple(&index, "from:cmbchina.com"), vec!["m-cmb-sub"]);
+    assert_eq!(search_simple(&index, "from:message.cmbchina.com"), vec!["m-cmb-sub"]);
+    assert_eq!(search_simple(&index, "is:unread"), vec!["m-cmb-sub"]);
+    assert_eq!(search_simple(&index, "is:read"), vec!["m-sent-read"]);
+    assert_eq!(search_simple(&index, "folder:inbox"), vec!["m-cmb-sub"]);
+    assert_eq!(search_simple(&index, "folder:sent"), vec!["m-sent-read"]);
+}

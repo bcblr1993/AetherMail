@@ -94,20 +94,30 @@ fn decode_bytes_with_hint(bytes: &[u8], charset_hint: Option<&str>) -> String {
         return String::from_utf8_lossy(bytes).into_owned();
     }
     if let Some(hint) = charset_hint {
-        let enc = resolve_encoding(hint);
-        if enc == UTF_8 {
-            if let Ok(s) = std::str::from_utf8(bytes) {
-                return s.to_string();
+        let norm = hint.trim().trim_matches('"').to_ascii_lowercase();
+        // Mislabeled `us-ascii` / `ascii` carrying non-ASCII bytes should auto-detect UTF-8/GB18030
+        // rather than forcing WINDOWS_1252 mojibake.
+        if norm != "us-ascii" && norm != "ascii" {
+            let enc = resolve_encoding(hint);
+            if enc == UTF_8 {
+                if let Ok(s) = std::str::from_utf8(bytes) {
+                    return s.to_string();
+                }
+                let (decoded, had_errors) = GB18030.decode_without_bom_handling(bytes);
+                if !had_errors {
+                    return decoded.into_owned();
+                }
             }
-            // Fallback for misdeclared UTF-8 containing raw GB18030
-            let (decoded, had_errors) = GB18030.decode_without_bom_handling(bytes);
+            let (decoded, had_errors) = enc.decode_without_bom_handling(bytes);
             if !had_errors {
                 return decoded.into_owned();
             }
-        }
-        let (decoded, had_errors) = enc.decode_without_bom_handling(bytes);
-        if !had_errors || enc != UTF_8 {
-            return decoded.into_owned();
+            if let Ok(s) = std::str::from_utf8(bytes) {
+                return s.to_string();
+            }
+            if enc != UTF_8 {
+                return decoded.into_owned();
+            }
         }
     }
 
@@ -264,33 +274,119 @@ fn decode_header_value(raw_bytes: &[u8], body_charset_hint: Option<&str>) -> Str
     result
 }
 
-fn extract_header_param(header_val: &str, param_name: &str) -> Option<String> {
-    // Support RFC 2231 `filename*=utf-8''...` as well as standard `param="val"` or `param=val`.
-    let ext_re = Regex::new(&format!(
-        r#"(?is)(?:^|;)\s*{param_name}\*\s*=\s*([^;\s]+)"#
-    ))
-    .ok()?;
-    if let Some(caps) = ext_re.captures(header_val) {
-        let raw = caps.get(1)?.as_str().trim().trim_matches('"');
-        if let Some((_, rest)) = raw.split_once("''") {
-            return Some(percent_decode(rest));
+fn split_semicolon_params(header_val: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in header_val.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
         }
-        return Some(percent_decode(raw));
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch == ';' && !in_quotes {
+            parts.push(&header_val[start..idx]);
+            start = idx + 1;
+        }
     }
-
-    let re = Regex::new(&format!(
-        r#"(?is)(?:^|;)\s*{param_name}\s*=\s*(?:"([^"]*)"|([^;\s]+))"#
-    ))
-    .ok()?;
-    let caps = re.captures(header_val)?;
-    let raw = caps
-        .get(1)
-        .or_else(|| caps.get(2))
-        .map(|m| m.as_str().trim().to_string())?;
-    Some(decode_header_value(raw.as_bytes(), None))
+    parts.push(&header_val[start..]);
+    parts
 }
 
-fn percent_decode(s: &str) -> String {
+fn unquote_param_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        inner.replace("\\\"", "\"").replace("\\\\", "\\")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn extract_header_param(header_val: &str, param_name: &str) -> Option<String> {
+    // Parse standard `param=...`, RFC 2231 `param*=charset'lang'...`, and continuations `param*0*=...; param*1*=...`.
+    let target = param_name.to_ascii_lowercase();
+    let mut exact_ext: Option<String> = None;
+    let mut exact_plain: Option<String> = None;
+    let mut cont_segments: Vec<(usize, bool, String)> = Vec::new();
+
+    for segment in split_semicolon_params(header_val) {
+        let Some((raw_k, raw_v)) = segment.split_once('=') else {
+            continue;
+        };
+        let key = raw_k.trim().to_ascii_lowercase();
+        let val = raw_v.trim();
+        if key == format!("{target}*") {
+            exact_ext = Some(val.trim_matches('"').to_string());
+        } else if key == target {
+            exact_plain = Some(unquote_param_value(val));
+        } else if let Some(rest) = key.strip_prefix(&target) {
+            if let Some(num_str) = rest.strip_prefix('*') {
+                let (num_part, is_percent) = if let Some(stripped) = num_str.strip_suffix('*') {
+                    (stripped, true)
+                } else {
+                    (num_str, false)
+                };
+                if !num_part.is_empty()
+                    && num_part.bytes().all(|b| b.is_ascii_digit())
+                    && let Ok(idx) = num_part.parse::<usize>()
+                {
+                    cont_segments.push((idx, is_percent, unquote_param_value(val)));
+                }
+            }
+        }
+    }
+
+    if let Some(raw) = exact_ext {
+        if let Some((charset_lang, rest)) = raw.split_once("''") {
+            let cs = charset_lang.split('\'').next().unwrap_or(charset_lang);
+            return Some(percent_decode_with_charset(rest, Some(cs)));
+        }
+        if let Some((cs, rest)) = raw.split_once('\'').and_then(|(c, r)| {
+            r.split_once('\'').map(|(_, actual)| (c, actual))
+        }) {
+            return Some(percent_decode_with_charset(rest, Some(cs)));
+        }
+        return Some(percent_decode_with_charset(&raw, None));
+    }
+
+    if !cont_segments.is_empty() {
+        cont_segments.sort_by_key(|(idx, _, _)| *idx);
+        let mut combined_bytes = Vec::new();
+        let mut charset_hint: Option<String> = None;
+        for (pos, (_, is_percent, seg)) in cont_segments.iter().enumerate() {
+            let slice = if pos == 0 && *is_percent {
+                if let Some((cs, rest)) = seg.split_once("''") {
+                    let c = cs.split('\'').next().unwrap_or(cs).trim();
+                    if !c.is_empty() {
+                        charset_hint = Some(c.to_string());
+                    }
+                    rest
+                } else {
+                    seg.as_str()
+                }
+            } else {
+                seg.as_str()
+            };
+            if *is_percent {
+                combined_bytes.extend_from_slice(&percent_decode_raw(slice));
+            } else {
+                combined_bytes.extend_from_slice(slice.as_bytes());
+            }
+        }
+        return Some(decode_bytes_with_hint(&combined_bytes, charset_hint.as_deref()));
+    }
+
+    exact_plain.map(|raw| decode_header_value(raw.as_bytes(), None))
+}
+
+fn percent_decode_raw(s: &str) -> Vec<u8> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -307,7 +403,12 @@ fn percent_decode(s: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
+}
+
+fn percent_decode_with_charset(s: &str, charset: Option<&str>) -> String {
+    let raw = percent_decode_raw(s);
+    decode_bytes_with_hint(&raw, charset)
 }
 
 fn header_str(headers: &[(String, Vec<u8>)], name: &str, charset_hint: Option<&str>) -> Option<String> {
@@ -369,39 +470,54 @@ fn parse_single_address(raw: &str) -> Option<EmailAddress> {
 }
 
 fn split_multipart_parts<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
+    if boundary.is_empty() {
+        return Vec::new();
+    }
     let marker = format!("--{boundary}");
     let marker_bytes = marker.as_bytes();
-    let mut positions = Vec::new();
+    let mut markers: Vec<(usize, Option<usize>)> = Vec::new();
     let mut i = 0;
     while i + marker_bytes.len() <= body.len() {
-        if &body[i..i + marker_bytes.len()] == marker_bytes {
-            let at_line_start = i == 0 || body[i - 1] == b'\n';
-            if at_line_start {
-                positions.push(i);
-                i += marker_bytes.len();
-                continue;
+        let at_line_start = i == 0 || body[i - 1] == b'\n';
+        if at_line_start && &body[i..i + marker_bytes.len()] == marker_bytes {
+            let mut after = i + marker_bytes.len();
+            if after + 2 <= body.len() && &body[after..after + 2] == b"--" {
+                let mut tail = after + 2;
+                while tail < body.len() && (body[tail] == b' ' || body[tail] == b'\t') {
+                    tail += 1;
+                }
+                if tail == body.len()
+                    || body[tail] == b'\n'
+                    || (tail + 1 < body.len() && &body[tail..tail + 2] == b"\r\n")
+                {
+                    markers.push((i, None));
+                    break;
+                }
+            } else {
+                while after < body.len() && (body[after] == b' ' || body[after] == b'\t') {
+                    after += 1;
+                }
+                if after + 2 <= body.len() && &body[after..after + 2] == b"\r\n" {
+                    markers.push((i, Some(after + 2)));
+                    i = after + 2;
+                    continue;
+                } else if after < body.len() && body[after] == b'\n' {
+                    markers.push((i, Some(after + 1)));
+                    i = after + 1;
+                    continue;
+                }
             }
         }
         i += 1;
     }
 
     let mut parts = Vec::new();
-    for idx in 0..positions.len() {
-        let start_marker = positions[idx] + marker_bytes.len();
-        if start_marker + 2 <= body.len() && &body[start_marker..start_marker + 2] == b"--" {
+    for idx in 0..markers.len() {
+        let Some(content_start) = markers[idx].1 else {
             break;
-        }
-        let content_start = if start_marker + 2 <= body.len()
-            && &body[start_marker..start_marker + 2] == b"\r\n"
-        {
-            start_marker + 2
-        } else if start_marker < body.len() && body[start_marker] == b'\n' {
-            start_marker + 1
-        } else {
-            continue;
         };
-        let content_end = if idx + 1 < positions.len() {
-            let mut end = positions[idx + 1];
+        let content_end = if idx + 1 < markers.len() {
+            let mut end = markers[idx + 1].0;
             if end >= 2 && &body[end - 2..end] == b"\r\n" {
                 end -= 2;
             } else if end >= 1 && body[end - 1] == b'\n' {
@@ -426,7 +542,7 @@ fn decode_transfer_encoding(body: &[u8], cte: Option<&str>) -> Vec<u8> {
     }
 }
 
-fn parse_mime_entity(raw: &[u8], out: &mut MimeBodies) {
+fn parse_mime_entity(raw: &[u8], out: &mut MimeBodies, in_alternative: bool) {
     let (hdr_end, body_start) = find_header_body_split(raw);
     let headers = parse_raw_headers(&raw[..hdr_end]);
     let body_bytes = &raw[body_start..];
@@ -443,8 +559,9 @@ fn parse_mime_entity(raw: &[u8], out: &mut MimeBodies) {
 
     if ct_essence.starts_with("multipart/") {
         if let Some(boundary) = extract_header_param(&content_type, "boundary") {
+            let child_alt = in_alternative || ct_essence == "multipart/alternative";
             for part in split_multipart_parts(body_bytes, &boundary) {
-                parse_mime_entity(part, out);
+                parse_mime_entity(part, out, child_alt);
             }
             return;
         }
@@ -470,16 +587,35 @@ fn parse_mime_entity(raw: &[u8], out: &mut MimeBodies) {
     let is_attachment_disp = disp_kind.as_deref() == Some("attachment");
     let is_inline_disp = disp_kind.as_deref() == Some("inline") || content_id.is_some();
 
+    let is_html_body_filename = filename.as_deref().is_some_and(|n| {
+        let lower = n.to_ascii_lowercase();
+        lower.ends_with(".html") || lower.ends_with(".htm")
+    });
     let is_body_text = (ct_essence == "text/plain" || ct_essence == "text/html")
         && !is_attachment_disp
-        && filename.is_none();
+        && content_id.is_none()
+        && (filename.is_none() || (ct_essence == "text/html" && is_html_body_filename));
 
     if is_body_text {
         let text = decode_bytes_with_hint(&decoded_bytes, charset.as_deref());
-        if ct_essence == "text/plain" && out.text_body.is_none() {
-            out.text_body = Some(text);
-        } else if ct_essence == "text/html" && out.html_body.is_none() {
-            out.html_body = Some(text);
+        if ct_essence == "text/plain" {
+            match &mut out.text_body {
+                None => out.text_body = Some(text),
+                Some(existing) if !in_alternative && !text.trim().is_empty() => {
+                    existing.push_str("\n\n");
+                    existing.push_str(&text);
+                }
+                _ => {}
+            }
+        } else if ct_essence == "text/html" {
+            match &mut out.html_body {
+                None => out.html_body = Some(text),
+                Some(existing) if !in_alternative && !text.trim().is_empty() => {
+                    existing.push_str("<br>");
+                    existing.push_str(&text);
+                }
+                _ => {}
+            }
         }
         return;
     }
@@ -534,6 +670,25 @@ fn build_snippet(text_body: Option<&str>, html_body: Option<&str>) -> String {
     collapsed.chars().take(160).collect()
 }
 
+fn parse_mime_date(raw: &str) -> Option<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc2822(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    // Strip trailing RFC 5322 comments like `(CST)` or `(UTC)`.
+    let without_comment = trimmed.split('(').next().unwrap_or(trimmed).trim();
+    let without_weekday = without_comment
+        .split_once(',')
+        .map(|(_, rest)| rest.trim())
+        .unwrap_or(without_comment);
+    DateTime::parse_from_rfc2822(without_comment)
+        .or_else(|_| DateTime::parse_from_str(without_comment, "%a, %d %b %Y %H:%M:%S %z"))
+        .or_else(|_| DateTime::parse_from_str(without_weekday, "%d %b %Y %H:%M:%S %z"))
+        .or_else(|_| DateTime::parse_from_str(without_weekday, "%d %b %Y %H:%M %z"))
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
 /// Parses a raw RFC822 message, repairing QQ Mail / GBK / GB18030 / BIG5 / RFC2047 encodings.
 pub fn parse_mime_message(raw_rfc822: &[u8]) -> CoreResult<ParsedMimeMessage> {
     if raw_rfc822.is_empty() {
@@ -569,9 +724,7 @@ pub fn parse_mime_message(raw_rfc822: &[u8]) -> CoreResult<ParsedMimeMessage> {
     let message_id_header = header_str(&raw_headers, "Message-ID", None)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let sent_at = header_str(&raw_headers, "Date", None)
-        .and_then(|d| DateTime::parse_from_rfc2822(d.trim()).ok())
-        .map(|dt| dt.with_timezone(&Utc));
+    let sent_at = header_str(&raw_headers, "Date", None).and_then(|d| parse_mime_date(&d));
 
     let headers: Vec<HeaderPair> = raw_headers
         .iter()
@@ -582,7 +735,7 @@ pub fn parse_mime_message(raw_rfc822: &[u8]) -> CoreResult<ParsedMimeMessage> {
         .collect();
 
     let mut bodies = MimeBodies::default();
-    parse_mime_entity(raw_rfc822, &mut bodies);
+    parse_mime_entity(raw_rfc822, &mut bodies, false);
 
     let (sanitized_html_body, tracking_pixels_stripped) = match &bodies.html_body {
         Some(html) => {

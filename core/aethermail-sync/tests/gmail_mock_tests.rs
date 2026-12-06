@@ -21,6 +21,7 @@ struct GmailMockState {
     modify_calls: Vec<(String, String)>,
     sent_raw_messages: Vec<String>,
     return_401: bool,
+    return_404_history: bool,
     rate_limit_send_attempts: usize,
 }
 
@@ -225,6 +226,12 @@ fn handle_gmail_request(
         }
         ("GET", "/gmail/v1/users/me/history") => {
             st.history_calls.push(query.to_string());
+            if st.return_404_history {
+                return (
+                    "404 Not Found",
+                    r#"{"error":{"code":404,"message":"Requested entity was not found."}}"#.to_string(),
+                );
+            }
             (
                 "200 OK",
                 serde_json::json!({
@@ -237,6 +244,13 @@ fn handle_gmail_request(
                                         "id": "g-msg-3",
                                         "threadId": "t-3",
                                         "labelIds": ["INBOX", "UNREAD"]
+                                    }
+                                }
+                            ],
+                            "messagesDeleted": [
+                                {
+                                    "message": {
+                                        "id": "g-msg-deleted"
                                     }
                                 }
                             ]
@@ -543,4 +557,52 @@ async fn sy04_gmail_401_unauthorized_returns_auth_error_and_emits_sync_failed() 
             ..
         }
     )));
+}
+
+#[tokio::test]
+async fn sy12_gmail_history_deletions_and_404_expired_cursor_fallback() {
+    let state = Arc::new(Mutex::new(GmailMockState::default()));
+    let base_url = start_gmail_mock_server(Arc::clone(&state)).await;
+    let coordinator = MailSyncCoordinator::new();
+    let account = gmail_account(base_url);
+    let creds = CredentialPayload::OAuth2 {
+        access_token: "ya29.tok".to_string(),
+        refresh_token: None,
+        expires_at: None,
+        scope: None,
+    };
+
+    // 1. History API returns messagesAdded + messagesDeleted
+    let delta = coordinator
+        .sync_account_with_options(
+            &account,
+            &creds,
+            &SyncOptions {
+                cursor: Some("1000".to_string()),
+                phase: SyncPhase::Incremental,
+                ..SyncOptions::default()
+            },
+            None,
+        )
+        .await
+        .expect("history sync");
+    assert_eq!(delta.deleted_remote_ids, vec!["g-msg-deleted".to_string()]);
+
+    // 2. Expired historyId (HTTP 404) falls back to /messages list cleanly
+    state.lock().unwrap().return_404_history = true;
+    let fallback = coordinator
+        .sync_account_with_options(
+            &account,
+            &creds,
+            &SyncOptions {
+                cursor: Some("1".to_string()),
+                phase: SyncPhase::Incremental,
+                ..SyncOptions::default()
+            },
+            None,
+        )
+        .await
+        .expect("404 expired historyId should fall back to messages list");
+    assert_eq!(fallback.fetched_messages.len(), 2);
+    assert_eq!(fallback.outcome.next_cursor.as_deref(), Some("1000"));
 }

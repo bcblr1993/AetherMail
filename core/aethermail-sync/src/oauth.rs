@@ -114,13 +114,18 @@ pub async fn refresh_oauth2_token(
             CoreError::Validation(format!("provider {provider:?} does not support OAuth2"))
         })?;
 
+    let mut form: Vec<(&str, String)> = vec![
+        ("grant_type", "refresh_token".to_string()),
+        ("client_id", client_id.to_string()),
+        ("refresh_token", refresh_token.to_string()),
+    ];
+    if !preset.oauth_scopes.is_empty() && provider == ProviderKind::Outlook {
+        form.push(("scope", preset.oauth_scopes.join(" ")));
+    }
+
     let resp = client
         .post(&token_url)
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("client_id", client_id),
-            ("refresh_token", refresh_token),
-        ])
+        .form(&form)
         .send()
         .await
         .map_err(|e| CoreError::Sync(format!("oauth2 token refresh failed: {e}")))?;

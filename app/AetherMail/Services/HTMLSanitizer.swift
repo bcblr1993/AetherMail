@@ -62,6 +62,20 @@ public final class HTMLSanitizer: HTMLSanitizerProtocol {
                 try? NSRegularExpression(pattern: "(?is)<\(tag)\\b[^>]*?/?>")
             )
         }
+    private static let docMetadataTagRegexes: [NSRegularExpression?] = [
+        try? NSRegularExpression(pattern: #"(?is)<!doctype\b[^>]*>"#),
+        try? NSRegularExpression(pattern: #"(?is)</?(?:html|head|body)\b[^>]*>"#),
+        try? NSRegularExpression(pattern: #"(?is)<title\b[^>]*>.*?</title>"#),
+        try? NSRegularExpression(pattern: #"(?is)<(?:meta|base|link)\b[^>]*?/?>"#)
+    ]
+    private static let styleBlockRegex = try? NSRegularExpression(pattern: #"(?is)(<style\b[^>]*>)(.*?)(</style>)"#)
+    private static let inlineStyleAttrRegex = try? NSRegularExpression(pattern: #"(?is)(\bstyle\s*=\s*)(["'])(.*?)\2"#)
+    private static let cssImportRegex = try? NSRegularExpression(pattern: #"(?i)@import\b[^;]*;?"#)
+    private static let cssMozBindingRegex = try? NSRegularExpression(pattern: #"(?i)-moz-binding\s*:[^;]*(?:;|$)"#)
+    private static let cssHtmlBodySelectorRegex = try? NSRegularExpression(pattern: #"(?im)(^|[},\s])(?:html|body)\b(?=\s*[,{.\s:#\[])"#)
+    private static let cssHeightTrapRegex = try? NSRegularExpression(pattern: #"(?i)\b(min-height|max-height|height)\s*:\s*(?:100%|100vh|100dvh)(?:\s*!important)?\s*(?=;|\}|$)"#)
+    private static let cssOverflowTrapRegex = try? NSRegularExpression(pattern: #"(?i)\boverflow(?:-y)?\s*:\s*(?:hidden|auto|scroll)(?:\s*!important)?\s*(?=;|\}|$)"#)
+    private static let cssPositionFixedRegex = try? NSRegularExpression(pattern: #"(?i)\bposition\s*:\s*(?:fixed|sticky)(?:\s*!important)?\s*(?=;|\}|$)"#)
     private static let eventAttrRegex = try? NSRegularExpression(pattern: #"(?i)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#)
     private static let dangerousSchemeRegex = try? NSRegularExpression(pattern: #"(?i)(href|src|action)\s*=\s*(?:"\s*(?:javascript|vbscript|data:text/html):[^"]*"|'\s*(?:javascript|vbscript|data:text/html):[^']*'|(?:javascript|vbscript):[^\s>]+)"#)
     private static let cssExprRegex = try? NSRegularExpression(pattern: #"(?i)expression\s*\([^)]*\)"#)
@@ -100,6 +114,15 @@ public final class HTMLSanitizer: HTMLSanitizerProtocol {
         let (noCssExpr, cssCount) = replacingMatches(in: output, regex: Self.cssExprRegex, with: "none")
         output = noCssExpr
         strippedScripts += cssCount
+
+        // 5. Unwrap full-document wrappers (<!DOCTYPE>, <html>, <head>, <body>, <meta>, <base>, <link>, <title>)
+        // while keeping <style> blocks from <head> and sanitizing height/overflow/fixed CSS traps.
+        for docRegex in Self.docMetadataTagRegexes {
+            let (cleaned, _) = replacingMatches(in: output, regex: docRegex, with: "")
+            output = cleaned
+        }
+        output = sanitizeStyleBlocks(in: output)
+        output = sanitizeInlineStyles(in: output)
 
         // 5. Inspect <img> tags for tracking pixels and remote image blocking
         if let imgRegex = Self.imgTagRegex {
@@ -144,8 +167,17 @@ public final class HTMLSanitizer: HTMLSanitizerProtocol {
                 .trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleanCid.isEmpty else { continue }
-            let dataURI = "data:\(att.contentType);base64,\(att.dataBase64)"
-            output = output.replacingOccurrences(of: "cid:\(cleanCid)", with: dataURI, options: .caseInsensitive)
+            let cleanType = att.contentType
+                .split(separator: ";")
+                .first
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? "application/octet-stream"
+            let dataURI = "data:\(cleanType);base64,\(att.dataBase64)"
+            let escaped = NSRegularExpression.escapedPattern(for: cleanCid)
+            if let regex = try? NSRegularExpression(pattern: "(?i)cid:\(escaped)(?=[\"'\\s)>;]|$)") {
+                let range = NSRange(location: 0, length: (output as NSString).length)
+                let template = NSRegularExpression.escapedTemplate(for: dataURI)
+                output = regex.stringByReplacingMatches(in: output, options: [], range: range, withTemplate: template)
+            }
         }
         return output
     }
@@ -167,6 +199,9 @@ public final class HTMLSanitizer: HTMLSanitizerProtocol {
     private func isTrackingPixelTag(_ tag: String) -> Bool {
         let lower = tag.lowercased()
         let isCid = lower.contains("cid:")
+        if isCid {
+            return false
+        }
 
         // Tiny dimensions: width=0/1 and height=0/1
         let hasTinyWidth = lower.range(of: #"\bwidth\s*=\s*["']?[01]["']?"#, options: .regularExpression) != nil
@@ -180,16 +215,98 @@ public final class HTMLSanitizer: HTMLSanitizerProtocol {
             return true
         }
 
-        // Known tracking domains/filenames (never flag inline cid:)
-        if !isCid {
-            for marker in Self.trackingDomains where lower.contains(marker) {
-                return true
-            }
-            if lower.contains("/pixel.gif") || lower.contains("/open.png") || lower.contains("/track.gif") {
-                return true
-            }
+        // Known tracking domains/filenames
+        for marker in Self.trackingDomains where lower.contains(marker) {
+            return true
+        }
+        if lower.contains("/pixel.gif") || lower.contains("/open.png") || lower.contains("/track.gif") {
+            return true
         }
         return false
+    }
+
+    private func sanitizeStyleBlocks(in html: String) -> String {
+        guard let regex = Self.styleBlockRegex else { return html }
+        let nsString = html as NSString
+        let matches = regex.matches(in: html, options: [], range: NSRange(location: 0, length: nsString.length))
+        guard !matches.isEmpty else { return html }
+
+        var rebuilt = ""
+        var cursor = 0
+        for match in matches {
+            let prefixRange = NSRange(location: cursor, length: match.range.location - cursor)
+            rebuilt += nsString.substring(with: prefixRange)
+
+            let openTag = nsString.substring(with: match.range(at: 1))
+            var css = nsString.substring(with: match.range(at: 2))
+            let closeTag = nsString.substring(with: match.range(at: 3))
+
+            css = replacingMatches(in: css, regex: Self.cssImportRegex, with: "").0
+            css = replacingMatches(in: css, regex: Self.cssMozBindingRegex, with: "").0
+            css = replacingMatches(in: css, regex: Self.cssHtmlBodySelectorRegex, with: "$1#__aether_root").0
+            css = sanitizeCSSDeclarations(css)
+
+            rebuilt += openTag + css + closeTag
+            cursor = match.range.location + match.range.length
+        }
+        if cursor < nsString.length {
+            rebuilt += nsString.substring(from: cursor)
+        }
+        return rebuilt
+    }
+
+    private func sanitizeInlineStyles(in html: String) -> String {
+        guard let regex = Self.inlineStyleAttrRegex else { return html }
+        let nsString = html as NSString
+        let matches = regex.matches(in: html, options: [], range: NSRange(location: 0, length: nsString.length))
+        guard !matches.isEmpty else { return html }
+
+        var rebuilt = ""
+        var cursor = 0
+        for match in matches {
+            let prefixRange = NSRange(location: cursor, length: match.range.location - cursor)
+            rebuilt += nsString.substring(with: prefixRange)
+
+            let attrPrefix = nsString.substring(with: match.range(at: 1))
+            let quote = nsString.substring(with: match.range(at: 2))
+            let styleBody = nsString.substring(with: match.range(at: 3))
+            let sanitizedBody = sanitizeCSSDeclarations(styleBody)
+
+            rebuilt += attrPrefix + quote + sanitizedBody + quote
+            cursor = match.range.location + match.range.length
+        }
+        if cursor < nsString.length {
+            rebuilt += nsString.substring(from: cursor)
+        }
+        return rebuilt
+    }
+
+    private func sanitizeCSSDeclarations(_ css: String) -> String {
+        var result = css
+        result = replacingMatches(in: result, regex: Self.cssMozBindingRegex, with: "").0
+        if let heightRegex = Self.cssHeightTrapRegex {
+            let ns = result as NSString
+            let matches = heightRegex.matches(in: result, options: [], range: NSRange(location: 0, length: ns.length))
+            if !matches.isEmpty {
+                var out = ""
+                var cur = 0
+                for m in matches {
+                    out += ns.substring(with: NSRange(location: cur, length: m.range.location - cur))
+                    let prop = ns.substring(with: m.range(at: 1)).lowercased()
+                    switch prop {
+                    case "min-height": out += "min-height: 0"
+                    case "max-height": out += "max-height: none"
+                    default: out += "height: auto"
+                    }
+                    cur = m.range.location + m.range.length
+                }
+                if cur < ns.length { out += ns.substring(from: cur) }
+                result = out
+            }
+        }
+        result = replacingMatches(in: result, regex: Self.cssOverflowTrapRegex, with: "overflow-y: visible").0
+        result = replacingMatches(in: result, regex: Self.cssPositionFixedRegex, with: "position: relative").0
+        return result
     }
 
     private func isRemoteImageTag(_ tag: String) -> Bool {

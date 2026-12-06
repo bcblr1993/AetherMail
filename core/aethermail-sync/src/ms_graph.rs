@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use aethermail_types::{
     AccountConfig, ComposeMessage, CoreError, CoreEvent, CoreResult, CredentialPayload,
     EmailAddress, Folder, FolderRole, MessageMutation, SyncOutcome,
@@ -248,6 +250,23 @@ async fn sync_ms_graph_inner(
                 .and_then(|f| f.flag_status)
                 .is_some_and(|s| s.eq_ignore_ascii_case("flagged"));
 
+            let has_att = msg.has_attachments.unwrap_or(false);
+            let raw_rfc822 = if has_att {
+                match send_with_retry(&options.retry_policy, || {
+                    client
+                        .get(format!("{base}/v1.0/me/messages/{}/$value", msg.id))
+                        .bearer_auth(token)
+                        .send()
+                })
+                .await
+                {
+                    Ok(raw_resp) => raw_resp.bytes().await.ok().map(|b| b.to_vec()),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+
             fetched_messages.push(FetchedMessage {
                 remote_id: msg.id,
                 thread_id: msg.conversation_id,
@@ -278,11 +297,11 @@ async fn sync_ms_graph_inner(
                 sent_at: Some(received_at),
                 is_read: msg.is_read.unwrap_or(false),
                 is_starred,
-                has_attachments: msg.has_attachments.unwrap_or(false),
+                has_attachments: has_att,
                 labels: Vec::new(),
                 text_body,
                 html_body,
-                raw_rfc822: None,
+                raw_rfc822,
             });
         }
 
@@ -296,6 +315,96 @@ async fn sync_ms_graph_inner(
         } else {
             delta_link = page.delta_link;
             break;
+        }
+    }
+
+    // Best-effort quick sync of secondary folders (`sentitems`, `archive`, `deleteditems`) on non-backfill sync.
+    if options.phase != aethermail_types::SyncPhase::BodiesBackfill
+        && options.before_uid.is_none()
+        && options.page_token.is_none()
+    {
+        for folder in &folders {
+            if matches!(
+                folder.role,
+                FolderRole::Sent | FolderRole::Archive | FolderRole::Trash
+            ) {
+                let url = format!(
+                    "{base}/v1.0/me/mailFolders/{}/messages?$top=10&$orderby=receivedDateTime%20desc",
+                    folder.remote_id
+                );
+                if let Ok(sec_resp) = send_with_retry(&options.retry_policy, || {
+                    client.get(&url).bearer_auth(token).send()
+                })
+                .await
+                    && let Ok(sec_page) = sec_resp.json::<GraphDeltaResponse>().await
+                {
+                    for msg in sec_page.value {
+                        if msg.removed.is_some() {
+                            continue;
+                        }
+                        let received_at = msg
+                            .received_date_time
+                            .as_deref()
+                            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                            .map(|dt| dt.with_timezone(&Utc))
+                            .unwrap_or_else(Utc::now);
+                        let (text_body, html_body) = match msg.body {
+                            Some(b) => {
+                                let content = b.content.unwrap_or_default();
+                                if b.content_type
+                                    .as_deref()
+                                    .is_some_and(|ct| ct.eq_ignore_ascii_case("html"))
+                                {
+                                    (None, Some(content))
+                                } else {
+                                    (Some(content), None)
+                                }
+                            }
+                            None => (None, None),
+                        };
+                        let is_starred = msg
+                            .flag
+                            .and_then(|f| f.flag_status)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("flagged"));
+                        fetched_messages.push(FetchedMessage {
+                            remote_id: msg.id,
+                            thread_id: msg.conversation_id,
+                            folder_remote_id: folder.remote_id.clone(),
+                            uid: None,
+                            subject: msg.subject.unwrap_or_default(),
+                            from: msg
+                                .from
+                                .map(|r| EmailAddress {
+                                    name: r.email_address.name,
+                                    address: r.email_address.address,
+                                })
+                                .unwrap_or_else(|| EmailAddress {
+                                    name: None,
+                                    address: String::new(),
+                                }),
+                            to: msg
+                                .to_recipients
+                                .into_iter()
+                                .map(|r| EmailAddress {
+                                    name: r.email_address.name,
+                                    address: r.email_address.address,
+                                })
+                                .collect(),
+                            cc: Vec::new(),
+                            snippet: msg.body_preview.unwrap_or_default(),
+                            received_at,
+                            sent_at: Some(received_at),
+                            is_read: msg.is_read.unwrap_or(false),
+                            is_starred,
+                            has_attachments: msg.has_attachments.unwrap_or(false),
+                            labels: Vec::new(),
+                            text_body,
+                            html_body,
+                            raw_rfc822: None,
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -336,6 +445,8 @@ async fn sync_ms_graph_inner(
         next_page_token,
         has_more_history,
         total_remote_hint: None,
+        uid_validity: None,
+        folder_cursors: HashMap::new(),
     })
 }
 

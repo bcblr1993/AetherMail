@@ -15,11 +15,24 @@ public struct OAuthTokens: Codable, Equatable, Sendable {
     }
 }
 
-public enum KeychainError: Error, Equatable, Sendable {
+public enum KeychainError: Error, LocalizedError, Equatable, Sendable {
     case unexpectedStatus(OSStatus)
     case encodingFailed
     case decodingFailed
     case unimplemented
+
+    public var errorDescription: String? {
+        switch self {
+        case let .unexpectedStatus(status):
+            return "macOS 钥匙串访问失败（状态码 \(status)），请检查钥匙串权限后重试"
+        case .encodingFailed:
+            return "凭据编码失败"
+        case .decodingFailed:
+            return "钥匙串中的凭据已损坏或格式无效，请重新登录"
+        case .unimplemented:
+            return "当前环境不支持钥匙串操作"
+        }
+    }
 }
 
 public protocol KeychainStoreProtocol: Sendable {

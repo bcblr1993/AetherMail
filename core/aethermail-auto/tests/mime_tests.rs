@@ -315,3 +315,51 @@ Content-Type: text/html; charset=utf-8\r\n\r\n\
     assert!(!parsed.snippet.contains("console.log"));
     assert!(parsed.snippet.contains("Hello world & welcome!"));
 }
+
+#[test]
+fn au08_us_ascii_mislabeled_utf8_rfc2231_boundary_prefix_and_cst_date() {
+    let processor = MailAutoProcessor::new();
+    let mut raw = Vec::new();
+    raw.extend_from_slice(
+        b"From: sender@example.com\r\n\
+          To: me@example.com\r\n\
+          Subject: ",
+    );
+    raw.extend_from_slice("中文邮件主题".as_bytes());
+    raw.extend_from_slice(
+        b"\r\n\
+          Date: Fri, 04 Dec 2026 12:00:00 +0800 (CST)\r\n\
+          Content-Type: multipart/mixed; boundary=\"bnd\"\r\n\r\n\
+          --bnd \r\n\
+          Content-Type: multipart/alternative; boundary=\"bnd_inner\"\r\n\r\n\
+          --bnd_inner\r\n\
+          Content-Type: text/plain; charset=us-ascii\r\n\r\n",
+    );
+    raw.extend_from_slice("正文 mislabeled us-ascii UTF-8".as_bytes());
+    raw.extend_from_slice(
+        b"\r\n\
+          --bnd_inner\r\n\
+          Content-Type: text/html; charset=utf-8; name=\"email.html\"\r\n\
+          Content-Disposition: inline; filename=\"email.html\"\r\n\r\n\
+          <p>HTML body</p>\r\n\
+          --bnd_inner--\r\n\
+          --bnd\r\n\
+          Content-Type: text/plain; charset=utf-8\r\n\r\n\
+          -- \r\nFooter disclaimer\r\n\
+          --bnd\r\n\
+          Content-Type: application/pdf\r\n\
+          Content-Disposition: attachment; filename*0*=gb18030''%B5%E7%D7%D3; filename*1*=%B7%A2%C6%B1.pdf\r\n\r\n\
+          %PDF-1.4\r\n\
+          --bnd--\r\n",
+    );
+
+    let parsed = processor.parse_mime(&raw).expect("complex MIME should parse");
+    assert_eq!(parsed.subject, "中文邮件主题");
+    assert!(parsed.sent_at.is_some(), "Date with (CST) comment should parse");
+    let text = parsed.text_body.as_deref().unwrap_or("");
+    assert!(text.contains("正文 mislabeled us-ascii UTF-8"), "got {text:?}");
+    assert!(text.contains("Footer disclaimer"), "multipart/mixed footer preserved: {text:?}");
+    assert_eq!(parsed.html_body.as_deref().map(str::trim), Some("<p>HTML body</p>"));
+    assert_eq!(parsed.attachments.len(), 1);
+    assert_eq!(parsed.attachments[0].filename, "电子发票.pdf");
+}

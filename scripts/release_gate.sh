@@ -10,10 +10,17 @@ APP_BIN="${APP_PATH}/Contents/MacOS/AetherMail"
 PLIST_PATH="${APP_PATH}/Contents/Info.plist"
 EXPECTED_TEAM_ID="5984KQD4D7"
 
+MIN_TOTAL_SWIFT_TESTS=50
+MIN_CORE_UI_E2E_TESTS=7
+MIN_UPDATER_E2E_TESTS=4
+
 SMOKE_PID=""
 CAP_PID=""
 SMOKE_HOME=""
 DEMO_HOME=""
+XCTEST_LOG=""
+SMOKE_LOG=""
+CAP_LOG=""
 
 cleanup() {
   if [[ -n "${SMOKE_PID}" ]] && kill -0 "${SMOKE_PID}" 2>/dev/null; then
@@ -26,29 +33,37 @@ cleanup() {
   fi
   [[ -n "${SMOKE_HOME}" && -d "${SMOKE_HOME}" ]] && rm -rf "${SMOKE_HOME}"
   [[ -n "${DEMO_HOME}" && -d "${DEMO_HOME}" ]] && rm -rf "${DEMO_HOME}"
+  [[ -n "${XCTEST_LOG}" && -f "${XCTEST_LOG}" ]] && rm -f "${XCTEST_LOG}"
+  [[ -n "${SMOKE_LOG}" && -f "${SMOKE_LOG}" ]] && rm -f "${SMOKE_LOG}"
+  [[ -n "${CAP_LOG}" && -f "${CAP_LOG}" ]] && rm -f "${CAP_LOG}"
   return 0
 }
 trap cleanup EXIT
 
 echo "============================================================"
-echo "[1/8] Running Rust workspace non-perf unit & integration tests"
+echo "AetherMail Zero-Bug Release Gate v2"
+echo "============================================================"
+
+echo "============================================================"
+echo "[1/9] Running Rust workspace non-perf unit & integration tests"
 echo "============================================================"
 cargo test --manifest-path "${CORE_DIR}/Cargo.toml" --workspace -- --skip perf_100k
 
 echo "============================================================"
-echo "[2/8] Running Rust 100k SQLite & Tantivy release benchmarks"
+echo "[2/9] Running Rust 100k SQLite & Tantivy release benchmarks"
 echo "============================================================"
 cargo test --manifest-path "${CORE_DIR}/Cargo.toml" --release -p aethermail-storage --test perf_100k_sqlite -- --include-ignored --nocapture
 cargo test --manifest-path "${CORE_DIR}/Cargo.toml" --release -p aethermail-search --test perf_100k -- --include-ignored --nocapture
 
 echo "============================================================"
-echo "[3/8] Building Rust core static library & verifying FFI ABI"
+echo "[3/9] Building Rust core static library & verifying FFI ABI"
 echo "============================================================"
 "${ROOT_DIR}/scripts/build_rust.sh" --release
 
 echo "============================================================"
-echo "[4/8] Generating Xcode project & running Swift XCTest suite"
+echo "[4/9] Generating Xcode project & running full Swift XCTest suite"
 echo "============================================================"
+XCTEST_LOG="$(mktemp /tmp/aethermail-xctest.XXXXXX.log)"
 (
   cd "${APP_DIR}"
   xcodegen generate
@@ -56,11 +71,70 @@ echo "============================================================"
     -project AetherMail.xcodeproj \
     -scheme AetherMail \
     -destination 'platform=macOS,arch=arm64' \
-    CODE_SIGNING_ALLOWED=NO
+    CODE_SIGNING_ALLOWED=NO 2>&1 | tee "${XCTEST_LOG}"
 )
 
 echo "============================================================"
-echo "[5/8] Building Release arm64 application bundle"
+echo "[5/9] Verifying Swift Unit, CoreUI E2E & Updater E2E test counts"
+echo "============================================================"
+python3 - "${XCTEST_LOG}" "${MIN_TOTAL_SWIFT_TESTS}" "${MIN_CORE_UI_E2E_TESTS}" "${MIN_UPDATER_E2E_TESTS}" <<'PY'
+import re
+import sys
+
+log_path, min_total_s, min_core_s, min_upd_s = sys.argv[1:5]
+min_total = int(min_total_s)
+min_core = int(min_core_s)
+min_upd = int(min_upd_s)
+
+with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+    text = f.read()
+
+pattern = re.compile(
+    r"Test Suite '([^']+)' (passed|failed) at .*?\n\s*Executed (\d+) tests?, with (\d+) failures? \((\d+) unexpected\)",
+    re.MULTILINE,
+)
+
+suites = {}
+for name, status, executed, failures, unexpected in pattern.findall(text):
+    suites[name] = {
+        "status": status,
+        "executed": int(executed),
+        "failures": int(failures),
+        "unexpected": int(unexpected),
+    }
+
+required = [
+    ("AetherMailTests.xctest", min_total),
+    ("CoreUIEndToEndTests", min_core),
+    ("UpdaterEndToEndTests", min_upd),
+]
+
+errors = []
+for suite_name, min_count in required:
+    info = suites.get(suite_name)
+    if info is None:
+        errors.append(f"Missing test suite summary for '{suite_name}'")
+        continue
+    print(
+        f"  Suite {suite_name}: status={info['status']}, "
+        f"executed={info['executed']} (min={min_count}), "
+        f"failures={info['failures']}, unexpected={info['unexpected']}"
+    )
+    if info["status"] != "passed":
+        errors.append(f"Suite '{suite_name}' did not pass (status={info['status']})")
+    if info["failures"] != 0 or info["unexpected"] != 0:
+        errors.append(f"Suite '{suite_name}' reported failures={info['failures']}, unexpected={info['unexpected']}")
+    if info["executed"] < min_count:
+        errors.append(f"Suite '{suite_name}' executed {info['executed']} tests, below minimum {min_count}")
+
+if errors:
+    for err in errors:
+        print(f"ERROR: {err}", file=sys.stderr)
+    sys.exit(1)
+PY
+
+echo "============================================================"
+echo "[6/9] Building Release arm64 application bundle"
 echo "============================================================"
 (
   cd "${APP_DIR}"
@@ -80,7 +154,7 @@ if [[ ! -x "${APP_BIN}" ]]; then
 fi
 
 echo "============================================================"
-echo "[6/8] Verifying Info.plist release contract"
+echo "[7/9] Verifying Info.plist release contract"
 echo "============================================================"
 BUNDLE_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${PLIST_PATH}")"
 BUILD_NUMBER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "${PLIST_PATH}")"
@@ -103,16 +177,17 @@ echo "  AetherMailUpdateChannel    = ${CHANNEL}"
 [[ "${CHANNEL}" == "stable" ]]
 
 echo "============================================================"
-echo "[7/8] Isolated real-mode cold-launch smoke & idle check"
+echo "[8/9] Isolated real-mode cold-launch smoke & idle check"
 echo "============================================================"
 SMOKE_HOME="$(mktemp -d /tmp/aethermail-smoke-home.XXXXXX)"
-CFFIXED_USER_HOME="${SMOKE_HOME}" HOME="${SMOKE_HOME}" "${APP_BIN}" --data-dir "${SMOKE_HOME}/data" >/tmp/aethermail_smoke.log 2>&1 &
+SMOKE_LOG="$(mktemp /tmp/aethermail-smoke.XXXXXX.log)"
+CFFIXED_USER_HOME="${SMOKE_HOME}" HOME="${SMOKE_HOME}" "${APP_BIN}" --data-dir "${SMOKE_HOME}/data" >"${SMOKE_LOG}" 2>&1 &
 SMOKE_PID=$!
 
 sleep 3
 if ! kill -0 "${SMOKE_PID}" 2>/dev/null; then
   echo "ERROR: Real-mode cold launch exited prematurely!" >&2
-  cat /tmp/aethermail_smoke.log >&2 || true
+  cat "${SMOKE_LOG}" >&2 || true
   exit 1
 fi
 
@@ -131,9 +206,10 @@ rm -rf "${SMOKE_HOME}"
 SMOKE_HOME=""
 
 echo "============================================================"
-echo "[8/8] Isolated Demo idle RSS & UI capture verification"
+echo "[9/9] Isolated Demo idle RSS & UI capture verification"
 echo "============================================================"
 DEMO_HOME="$(mktemp -d /tmp/aethermail-demo-home.XXXXXX)"
+CAP_LOG="$(mktemp /tmp/aethermail-cap.XXXXXX.log)"
 CFFIXED_USER_HOME="${DEMO_HOME}" HOME="${DEMO_HOME}" "${APP_BIN}" --seed-demo --data-dir "${DEMO_HOME}/data" >/dev/null 2>&1 &
 CAP_PID=$!
 sleep 3
@@ -155,7 +231,7 @@ CAP_PID=""
 SHOT_DIR="${APP_DIR}/build/screenshots-v${BUNDLE_VERSION}"
 rm -rf "${SHOT_DIR}"
 mkdir -p "${SHOT_DIR}"
-CFFIXED_USER_HOME="${DEMO_HOME}" HOME="${DEMO_HOME}" "${APP_BIN}" --seed-demo --data-dir "${DEMO_HOME}/data" --capture-ui "${SHOT_DIR}" >/tmp/aethermail_cap.log 2>&1 &
+CFFIXED_USER_HOME="${DEMO_HOME}" HOME="${DEMO_HOME}" "${APP_BIN}" --seed-demo --data-dir "${DEMO_HOME}/data" --capture-ui "${SHOT_DIR}" >"${CAP_LOG}" 2>&1 &
 CAP_PID=$!
 
 PEAK_RSS_KB=0
@@ -180,7 +256,7 @@ DEMO_HOME=""
 
 if [[ "${CAP_EXIT}" -ne 0 ]]; then
   echo "ERROR: Demo UI capture failed with exit code ${CAP_EXIT}" >&2
-  cat /tmp/aethermail_cap.log >&2 || true
+  cat "${CAP_LOG}" >&2 || true
   exit 1
 fi
 echo "  Demo UI capture peak RSS (with offscreen Retina rasterization) = ${PEAK_RSS_KB} KB"
@@ -191,6 +267,7 @@ REQUIRED_SHOTS=(
   "shot_03_rules.png"
   "shot_04_add_account.png"
   "shot_05_updater.png"
+  "shot_06_long_mail.png"
 )
 for shot in "${REQUIRED_SHOTS[@]}"; do
   FILE="${SHOT_DIR}/${shot}"
@@ -206,7 +283,6 @@ for shot in "${REQUIRED_SHOTS[@]}"; do
   echo "  Verified ${shot} (${SIZE_BYTES} bytes)"
 done
 
-rm -f /tmp/aethermail_smoke.log /tmp/aethermail_cap.log
 echo "============================================================"
-echo "RELEASE GATE PASSED: v${BUNDLE_VERSION} (Build ${BUILD_NUMBER})"
+echo "RELEASE GATE v2 PASSED: v${BUNDLE_VERSION} (Build ${BUILD_NUMBER})"
 echo "============================================================"

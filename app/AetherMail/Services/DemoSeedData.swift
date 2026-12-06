@@ -124,6 +124,22 @@ public enum DemoSeedData {
                 hasAttachments: false,
                 category: .otp,
                 trackingPixelsStripped: 0
+            ),
+            MessageSummary(
+                id: "m7",
+                accountId: "acc-gmail",
+                folderId: "inbox-gmail",
+                messageIdHeader: "<weekly-digest-202612@swift.org>",
+                subject: "Apple Silicon Weekly #42 · Swift 6 并发与长 HTML 周报排版测试",
+                from: EmailAddress(name: "Apple Silicon Weekly", address: "digest@swift.org"),
+                to: [EmailAddress(address: "alex@gmail.com")],
+                snippet: "本期包含 40 项性能基准对比、完整响应式 HTML 表格与长图文技术通讯。",
+                receivedAt: now.addingTimeInterval(-259200),
+                isRead: true,
+                isStarred: false,
+                hasAttachments: false,
+                category: .newsletter,
+                trackingPixelsStripped: 1
             )
         ]
     }
@@ -285,6 +301,52 @@ public enum DemoSeedData {
             attachments = [
                 AttachmentMeta(id: "att-m5", messageId: "m5", filename: "Apple_电子发票_W928371645.pdf", contentType: "application/pdf", sizeBytes: 220_160, blake3Hash: "appleinv05")
             ]
+        case "m7":
+            let sections = (1...36).map { idx in
+                """
+                <div style="padding:12px 14px;margin-bottom:12px;border:1px solid rgba(128,128,128,0.2);border-radius:8px;">
+                  <h3 style="margin:0 0 6px 0;">#\(idx) Swift 6 Strict Concurrency &amp; Rust FFI 零拷贝优化</h3>
+                  <p style="margin:0;">第 \(idx) 节详细分析了 macOS 15 WKWebView 与 SwiftUI ScrollView 协同滚动、Zstd 本地去重归档以及 Tantivy 中文分词索引在 10 万封邮件规模下的实时响应表现。</p>
+                </div>
+                """
+            }.joined(separator: "\n")
+            htmlBody = """
+            <!DOCTYPE html>
+            <html>
+            <head>
+              <meta charset="utf-8" />
+              <style>
+                html, body { height: 100%; overflow: hidden; margin: 0; }
+                .newsletter-shell { height: 100%; overflow: auto; }
+              </style>
+            </head>
+            <body>
+              <div class="newsletter-shell" style="height:100%;overflow:auto;">
+                <h2>Apple Silicon Weekly #42</h2>
+                <p>这是一封包含完整 DOCTYPE、全局 CSS 高度锁定以及宽表格的真实长图文周报，用于验证长邮件完整展开与顺滑滚动。</p>
+                <table style="width:1280px;border-collapse:collapse;margin:12px 0;">
+                  <tr>
+                    <th style="border:1px solid rgba(128,128,128,0.3);padding:6px 10px;">模块</th>
+                    <th style="border:1px solid rgba(128,128,128,0.3);padding:6px 10px;">100k 检索耗时</th>
+                    <th style="border:1px solid rgba(128,128,128,0.3);padding:6px 10px;">Zstd 压缩率</th>
+                    <th style="border:1px solid rgba(128,128,128,0.3);padding:6px 10px;">内存占用</th>
+                    <th style="border:1px solid rgba(128,128,128,0.3);padding:6px 10px;">备注说明</th>
+                  </tr>
+                  <tr>
+                    <td style="border:1px solid rgba(128,128,128,0.3);padding:6px 10px;">aethermail-search</td>
+                    <td style="border:1px solid rgba(128,128,128,0.3);padding:6px 10px;">2.8 ms</td>
+                    <td style="border:1px solid rgba(128,128,128,0.3);padding:6px 10px;">—</td>
+                    <td style="border:1px solid rgba(128,128,128,0.3);padding:6px 10px;">34 MB</td>
+                    <td style="border:1px solid rgba(128,128,128,0.3);padding:6px 10px;">jieba-rs + Tantivy BM25 跨账号即时检索</td>
+                  </tr>
+                </table>
+                \(sections)
+                <p style="font-weight:bold;">— 周报底部结束标志 —</p>
+              </div>
+            </body>
+            </html>
+            """
+            attachments = []
         default:
             htmlBody = "<p>\(msg.snippet)</p>"
             attachments = []

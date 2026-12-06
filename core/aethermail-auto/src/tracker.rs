@@ -22,11 +22,35 @@ fn img_tag_regex() -> &'static Regex {
     })
 }
 
-fn attr_regex(name: &str) -> Regex {
-    Regex::new(&format!(
-        r#"(?is)\b{name}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#
-    ))
-    .expect("valid attr regex")
+fn attr_regex(name: &str) -> &'static Regex {
+    static SRC_RE: OnceLock<Regex> = OnceLock::new();
+    static STYLE_RE: OnceLock<Regex> = OnceLock::new();
+    static WIDTH_RE: OnceLock<Regex> = OnceLock::new();
+    static HEIGHT_RE: OnceLock<Regex> = OnceLock::new();
+    static ALT_RE: OnceLock<Regex> = OnceLock::new();
+
+    match name {
+        "src" => SRC_RE.get_or_init(|| {
+            Regex::new(r#"(?is)\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)
+                .expect("valid src attr regex")
+        }),
+        "style" => STYLE_RE.get_or_init(|| {
+            Regex::new(r#"(?is)\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)
+                .expect("valid style attr regex")
+        }),
+        "width" => WIDTH_RE.get_or_init(|| {
+            Regex::new(r#"(?is)\bwidth\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)
+                .expect("valid width attr regex")
+        }),
+        "height" => HEIGHT_RE.get_or_init(|| {
+            Regex::new(r#"(?is)\bheight\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)
+                .expect("valid height attr regex")
+        }),
+        _ => ALT_RE.get_or_init(|| {
+            Regex::new(r#"(?is)\balt\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)
+                .expect("valid alt attr regex")
+        }),
+    }
 }
 
 fn extract_attr(tag: &str, name: &str) -> Option<String> {
@@ -48,17 +72,28 @@ fn parse_px_dimension(raw: &str) -> Option<u32> {
 }
 
 fn style_has_hidden_or_tiny(style: &str) -> bool {
-    let lower = style.to_ascii_lowercase();
-    let compact: String = lower.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    if compact.contains("display:none") || compact.contains("visibility:hidden") {
-        return true;
+    let mut width_tiny = false;
+    let mut height_tiny = false;
+    for decl in style.split(';') {
+        let Some((raw_prop, raw_val)) = decl.split_once(':') else {
+            continue;
+        };
+        let prop = raw_prop.trim().to_ascii_lowercase();
+        let val: String = raw_val
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        match prop.as_str() {
+            "display" if val == "none" => return true,
+            "visibility" if val == "hidden" => return true,
+            "opacity" if val == "0" || val == "0.0" => return true,
+            "width" if matches!(val.as_str(), "0" | "0px" | "1px") => width_tiny = true,
+            "height" if matches!(val.as_str(), "0" | "0px" | "1px") => height_tiny = true,
+            _ => {}
+        }
     }
-    if compact.contains("opacity:0;") || compact.ends_with("opacity:0") {
-        return true;
-    }
-    let tiny_w = compact.contains("width:0") || compact.contains("width:1px");
-    let tiny_h = compact.contains("height:0") || compact.contains("height:1px");
-    tiny_w && tiny_h
+    width_tiny && height_tiny
 }
 
 fn is_tracking_pixel(tag: &str) -> bool {

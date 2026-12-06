@@ -119,10 +119,11 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
                 </body></html>
                 """
             case let .failure(err):
+                let escapedMsg = Self.escapeHTML(err.localizedDescription)
                 htmlBody = """
                 <!doctype html><html><head><meta charset="utf-8"><title>AetherMail 授权失败</title></head>
                 <body style="font-family:-apple-system,sans-serif;text-align:center;padding:48px;">
-                <h2>授权未完成</h2><p>\(err.localizedDescription)</p>
+                <h2>授权未完成</h2><p>\(escapedMsg)</p>
                 </body></html>
                 """
             case .ignored:
@@ -218,5 +219,14 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
         }
         let state = items.first(where: { $0.name == "state" })?.value
         return .success(OAuthCallbackResult(code: code, state: state))
+    }
+
+    private static func escapeHTML(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "'", with: "&#39;")
     }
 }

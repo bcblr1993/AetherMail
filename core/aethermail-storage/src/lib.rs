@@ -158,10 +158,43 @@ impl StorageManager {
         })
     }
 
-    /// Deletes a folder and cascades to its messages.
+    /// Deletes a folder and cascades to its messages, decrementing blob reference counts.
     pub fn delete_folder(&self, folder_id: &str) -> CoreResult<()> {
         self.with_writer(|conn| {
-            let affected = conn
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
+
+            let mut msg_hashes = Vec::new();
+            {
+                let mut stmt = tx
+                    .prepare_cached("SELECT raw_blake3_hash FROM messages WHERE folder_id = ?1")
+                    .map_err(map_sqlite_err)?;
+                let rows = stmt
+                    .query_map([folder_id], |r| r.get::<_, String>(0))
+                    .map_err(map_sqlite_err)?;
+                for row in rows {
+                    msg_hashes.push(row.map_err(map_sqlite_err)?);
+                }
+            }
+            let mut att_hashes = Vec::new();
+            {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "SELECT a.blake3_hash FROM attachments a
+                         INNER JOIN messages m ON m.id = a.message_id
+                         WHERE m.folder_id = ?1",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let rows = stmt
+                    .query_map([folder_id], |r| r.get::<_, String>(0))
+                    .map_err(map_sqlite_err)?;
+                for row in rows {
+                    att_hashes.push(row.map_err(map_sqlite_err)?);
+                }
+            }
+
+            let affected = tx
                 .execute("DELETE FROM folders WHERE id = ?1", [folder_id])
                 .map_err(map_sqlite_err)?;
             if affected == 0 {
@@ -169,7 +202,73 @@ impl StorageManager {
                     "folder `{folder_id}` not found"
                 )));
             }
+
+            for hash in msg_hashes.into_iter().chain(att_hashes.into_iter()) {
+                blobs::decrement_blob_if_exists(&tx, &hash)?;
+            }
+
+            tx.commit().map_err(map_sqlite_err)?;
             Ok(())
+        })?;
+        let _ = self.prune_blobs();
+        Ok(())
+    }
+
+    /// Ensures a blob exists on disk and in `blobs` without incrementing `ref_count`.
+    pub fn ensure_blob_exists(&self, bytes: &[u8]) -> CoreResult<String> {
+        let prepared = blobs::prepare_blob(&self.inner.blobs_dir, bytes)?;
+        self.with_writer(|conn| blobs::commit_prepared_blob(conn, prepared, Some(bytes), false))
+    }
+
+    /// Recalculates `total_count` and `unread_count` for all folders of an account from stored messages.
+    pub fn recalculate_account_folder_counts(&self, account_id: &str) -> CoreResult<()> {
+        self.with_writer(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
+            let folder_ids: HashSet<String> = {
+                let mut stmt = tx
+                    .prepare_cached("SELECT id FROM folders WHERE account_id = ?1")
+                    .map_err(map_sqlite_err)?;
+                let rows = stmt
+                    .query_map([account_id], |r| r.get::<_, String>(0))
+                    .map_err(map_sqlite_err)?;
+                rows.collect::<Result<HashSet<_>, _>>()
+                    .map_err(map_sqlite_err)?
+            };
+            recalculate_folder_counts(&tx, &folder_ids)?;
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(())
+        })
+    }
+
+    /// Resolves local `messages.id` values matching any of `remote_ids` for `account_id`.
+    pub fn list_message_ids_by_remote_ids(
+        &self,
+        account_id: &str,
+        remote_ids: &[String],
+    ) -> CoreResult<Vec<String>> {
+        if remote_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wanted: HashSet<&str> = remote_ids.iter().map(String::as_str).collect();
+        self.with_reader(|conn| {
+            let mut stmt = conn
+                .prepare_cached("SELECT id, remote_id FROM messages WHERE account_id = ?1")
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map([account_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(map_sqlite_err)?;
+            let mut matched = Vec::new();
+            for row in rows {
+                let (id, rid) = row.map_err(map_sqlite_err)?;
+                if wanted.contains(rid.as_str()) {
+                    matched.push(id);
+                }
+            }
+            Ok(matched)
         })
     }
 
@@ -331,6 +430,25 @@ impl StorageManager {
 
     /// Transactionally inserts or updates a batch of messages and recalculates affected folder counts.
     pub fn upsert_messages_batch(&self, messages: &[MessageDetail]) -> CoreResult<usize> {
+        self.upsert_messages_inner(messages, false, false)
+    }
+
+    /// Transactionally inserts/updates messages while managing `blobs.ref_count` deltas and optional
+    /// preservation of local flags/folder for rows with pending outbox mutations.
+    pub fn upsert_messages_with_refcount(
+        &self,
+        messages: &[MessageDetail],
+        preserve_pending_local_state: bool,
+    ) -> CoreResult<usize> {
+        self.upsert_messages_inner(messages, true, preserve_pending_local_state)
+    }
+
+    fn upsert_messages_inner(
+        &self,
+        messages: &[MessageDetail],
+        manage_blob_refs: bool,
+        preserve_pending_local_state: bool,
+    ) -> CoreResult<usize> {
         if messages.is_empty() {
             return Ok(0);
         }
@@ -340,10 +458,42 @@ impl StorageManager {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sqlite_err)?;
             let mut affected_folders = HashSet::new();
+            let mut pending_remote_ids: HashSet<(String, String)> = HashSet::new();
+
+            if preserve_pending_local_state {
+                let account_ids: HashSet<&str> = messages
+                    .iter()
+                    .map(|m| m.summary.account_id.as_str())
+                    .collect();
+                let mut pend_stmt = tx
+                    .prepare_cached(
+                        "SELECT remote_ids_json FROM pending_mutations WHERE account_id = ?1",
+                    )
+                    .map_err(map_sqlite_err)?;
+                for acc in account_ids {
+                    let rows = pend_stmt
+                        .query_map([acc], |row| row.get::<_, String>(0))
+                        .map_err(map_sqlite_err)?;
+                    for r in rows {
+                        let json_s = r.map_err(map_sqlite_err)?;
+                        if let Ok(rids) = from_json_str::<Vec<String>>(&json_s) {
+                            for rid in rids {
+                                pending_remote_ids.insert((acc.to_string(), rid));
+                            }
+                        }
+                    }
+                }
+            }
 
             {
-                let mut prev_folder_stmt = tx
-                    .prepare_cached("SELECT folder_id FROM messages WHERE id = ?1")
+                let mut prev_msg_stmt = tx
+                    .prepare_cached(
+                        "SELECT folder_id, raw_blake3_hash, is_read, is_starred, labels_json
+                         FROM messages WHERE id = ?1",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let mut prev_att_stmt = tx
+                    .prepare_cached("SELECT blake3_hash FROM attachments WHERE message_id = ?1")
                     .map_err(map_sqlite_err)?;
                 let mut upsert_msg_stmt = tx
                     .prepare_cached(
@@ -403,20 +553,54 @@ impl StorageManager {
 
                 for msg in messages {
                     let s = &msg.summary;
-                    if let Some(old_folder) = prev_folder_stmt
-                        .query_row([&s.id], |row| row.get::<_, String>(0))
+                    let existing_row: Option<(String, String, i64, i64, String)> = prev_msg_stmt
+                        .query_row([&s.id], |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+                        })
                         .optional()
-                        .map_err(map_sqlite_err)?
+                        .map_err(map_sqlite_err)?;
+
+                    let old_att_hashes: Vec<String> = if manage_blob_refs && existing_row.is_some() {
+                        let rows = prev_att_stmt
+                            .query_map([&s.id], |r| r.get::<_, String>(0))
+                            .map_err(map_sqlite_err)?;
+                        rows.collect::<Result<Vec<_>, _>>()
+                            .map_err(map_sqlite_err)?
+                    } else {
+                        Vec::new()
+                    };
+
+                    let mut effective_folder_id = s.folder_id.clone();
+                    let mut effective_is_read = s.is_read as i64;
+                    let mut effective_is_starred = s.is_starred as i64;
+                    let mut effective_labels_json = to_json_string(&s.labels)?;
+
+                    if let Some((old_folder, old_raw_hash, old_read, old_starred, old_labels)) =
+                        &existing_row
                     {
-                        affected_folders.insert(old_folder);
+                        affected_folders.insert(old_folder.clone());
+                        if preserve_pending_local_state
+                            && pending_remote_ids
+                                .contains(&(s.account_id.clone(), s.remote_id.clone()))
+                        {
+                            effective_folder_id = old_folder.clone();
+                            effective_is_read = *old_read;
+                            effective_is_starred = *old_starred;
+                            effective_labels_json = old_labels.clone();
+                        }
+                        if manage_blob_refs && old_raw_hash != &msg.raw_blake3_hash {
+                            blobs::decrement_blob_if_exists(&tx, old_raw_hash)?;
+                            blobs::increment_blob_if_exists(&tx, &msg.raw_blake3_hash)?;
+                        }
+                    } else if manage_blob_refs {
+                        blobs::increment_blob_if_exists(&tx, &msg.raw_blake3_hash)?;
                     }
-                    affected_folders.insert(s.folder_id.clone());
+                    affected_folders.insert(effective_folder_id.clone());
 
                     let to_json = to_json_string(&s.to)?;
                     let cc_json = to_json_string(&msg.cc)?;
                     let bcc_json = to_json_string(&msg.bcc)?;
                     let reply_to_json = to_json_string(&msg.reply_to)?;
-                    let labels_json = to_json_string(&s.labels)?;
                     let headers_json = to_json_string(&msg.headers)?;
                     let category = serialize_enum(&s.category)?;
 
@@ -424,7 +608,7 @@ impl StorageManager {
                         .execute(params![
                             s.id,
                             s.account_id,
-                            s.folder_id,
+                            effective_folder_id,
                             s.thread_id,
                             s.remote_id,
                             s.uid,
@@ -439,11 +623,11 @@ impl StorageManager {
                             s.snippet,
                             s.received_at.timestamp_millis(),
                             s.sent_at.map(|dt| dt.timestamp_millis()),
-                            s.is_read as i64,
-                            s.is_starred as i64,
+                            effective_is_read,
+                            effective_is_starred,
                             s.has_attachments as i64,
                             category,
-                            labels_json,
+                            effective_labels_json,
                             s.tracking_pixels_stripped,
                             msg.text_body,
                             msg.html_body,
@@ -453,21 +637,27 @@ impl StorageManager {
                         ])
                         .map_err(map_sqlite_err)?;
 
-                    if !msg.attachments.is_empty() {
-                        del_att_stmt.execute([&s.id]).map_err(map_sqlite_err)?;
-                        for att in &msg.attachments {
-                            ins_att_stmt
-                                .execute(params![
-                                    att.id,
-                                    s.id,
-                                    att.filename,
-                                    att.content_type,
-                                    att.size_bytes as i64,
-                                    att.content_id,
-                                    att.is_inline as i64,
-                                    att.blake3_hash,
-                                ])
-                                .map_err(map_sqlite_err)?;
+                    del_att_stmt.execute([&s.id]).map_err(map_sqlite_err)?;
+                    if manage_blob_refs {
+                        for old_h in &old_att_hashes {
+                            blobs::decrement_blob_if_exists(&tx, old_h)?;
+                        }
+                    }
+                    for att in &msg.attachments {
+                        ins_att_stmt
+                            .execute(params![
+                                att.id,
+                                s.id,
+                                att.filename,
+                                att.content_type,
+                                att.size_bytes as i64,
+                                att.content_id,
+                                att.is_inline as i64,
+                                att.blake3_hash,
+                            ])
+                            .map_err(map_sqlite_err)?;
+                        if manage_blob_refs {
+                            blobs::increment_blob_if_exists(&tx, &att.blake3_hash)?;
                         }
                     }
 
@@ -518,6 +708,11 @@ impl StorageManager {
             });
         }
 
+        const SUMMARY_COLUMNS: &str =
+            "m.id, m.account_id, m.folder_id, m.thread_id, m.remote_id, m.uid, m.message_id_header,
+             m.subject, m.from_name, m.from_address, m.to_json, m.snippet, m.received_at_ms, m.sent_at_ms,
+             m.is_read, m.is_starred, m.has_attachments, m.category, m.labels_json, m.tracking_pixels_stripped";
+
         self.with_reader(|conn| {
             let mut conditions: Vec<String> = Vec::new();
             let mut bind_values: Vec<Value> = Vec::new();
@@ -530,7 +725,7 @@ impl StorageManager {
                 bind_values.push(Value::Text(folder_id.clone()));
                 conditions.push(format!("m.folder_id = ?{}", bind_values.len()));
             }
-            if let Some(role) = query.folder_role {
+            let role_folder_ids = if let Some(role) = query.folder_role {
                 let role_str = serialize_enum(&role)?;
                 let mut folder_ids = Vec::new();
                 if let Some(account_id) = &query.account_id {
@@ -563,15 +758,10 @@ impl StorageManager {
                         total_estimate: Some(0),
                     });
                 }
-                let placeholders: Vec<String> = folder_ids
-                    .into_iter()
-                    .map(|fid| {
-                        bind_values.push(Value::Text(fid));
-                        format!("?{}", bind_values.len())
-                    })
-                    .collect();
-                conditions.push(format!("m.folder_id IN ({})", placeholders.join(", ")));
-            }
+                Some(folder_ids)
+            } else {
+                None
+            };
             if let Some(category) = query.category {
                 bind_values.push(Value::Text(serialize_enum(&category)?));
                 conditions.push(format!("m.category = ?{}", bind_values.len()));
@@ -599,25 +789,64 @@ impl StorageManager {
                 ));
             }
 
-            let where_clause = if conditions.is_empty() {
-                String::new()
-            } else {
-                format!("WHERE {}", conditions.join(" AND "))
-            };
-
             let fetch_limit = (query.limit as i64).saturating_add(1);
-            bind_values.push(Value::Integer(fetch_limit));
-            let limit_param = bind_values.len();
-
-            let sql = format!(
-                "SELECT m.id, m.account_id, m.folder_id, m.thread_id, m.remote_id, m.uid, m.message_id_header,
-                        m.subject, m.from_name, m.from_address, m.to_json, m.snippet, m.received_at_ms, m.sent_at_ms,
-                        m.is_read, m.is_starred, m.has_attachments, m.category, m.labels_json, m.tracking_pixels_stripped
-                 FROM messages m
-                 {where_clause}
-                 ORDER BY m.received_at_ms DESC, m.id DESC
-                 LIMIT ?{limit_param}"
-            );
+            let sql = match role_folder_ids {
+                // Multi-folder role queries (e.g. unified Inbox) use per-folder top-K arms so
+                // SQLite satisfies `ORDER BY received_at_ms DESC, id DESC LIMIT K` via
+                // `idx_messages_folder_keyset` instead of scanning & temp-sorting all rows.
+                Some(folder_ids) if (2..=16).contains(&folder_ids.len()) && query.folder_id.is_none() => {
+                    bind_values.push(Value::Integer(fetch_limit));
+                    let limit_param = bind_values.len();
+                    let mut arms = Vec::with_capacity(folder_ids.len());
+                    for fid in folder_ids {
+                        bind_values.push(Value::Text(fid));
+                        let fid_param = bind_values.len();
+                        let mut arm_conditions = vec![format!("m.folder_id = ?{fid_param}")];
+                        arm_conditions.extend(conditions.iter().cloned());
+                        let arm_where = format!("WHERE {}", arm_conditions.join(" AND "));
+                        arms.push(format!(
+                            "SELECT * FROM (SELECT {SUMMARY_COLUMNS} FROM messages m {arm_where} ORDER BY m.received_at_ms DESC, m.id DESC LIMIT ?{limit_param})"
+                        ));
+                    }
+                    format!(
+                        "{} ORDER BY received_at_ms DESC, id DESC LIMIT ?{limit_param}",
+                        arms.join(" UNION ALL ")
+                    )
+                }
+                Some(folder_ids) => {
+                    if folder_ids.len() == 1 {
+                        bind_values.push(Value::Text(folder_ids.into_iter().next().unwrap()));
+                        conditions.push(format!("m.folder_id = ?{}", bind_values.len()));
+                    } else {
+                        let placeholders: Vec<String> = folder_ids
+                            .into_iter()
+                            .map(|fid| {
+                                bind_values.push(Value::Text(fid));
+                                format!("?{}", bind_values.len())
+                            })
+                            .collect();
+                        conditions.push(format!("m.folder_id IN ({})", placeholders.join(", ")));
+                    }
+                    let where_clause = format!("WHERE {}", conditions.join(" AND "));
+                    bind_values.push(Value::Integer(fetch_limit));
+                    let limit_param = bind_values.len();
+                    format!(
+                        "SELECT {SUMMARY_COLUMNS} FROM messages m {where_clause} ORDER BY m.received_at_ms DESC, m.id DESC LIMIT ?{limit_param}"
+                    )
+                }
+                None => {
+                    let where_clause = if conditions.is_empty() {
+                        String::new()
+                    } else {
+                        format!("WHERE {}", conditions.join(" AND "))
+                    };
+                    bind_values.push(Value::Integer(fetch_limit));
+                    let limit_param = bind_values.len();
+                    format!(
+                        "SELECT {SUMMARY_COLUMNS} FROM messages m {where_clause} ORDER BY m.received_at_ms DESC, m.id DESC LIMIT ?{limit_param}"
+                    )
+                }
+            };
 
             let mut stmt = conn.prepare_cached(&sql).map_err(map_sqlite_err)?;
             let params_refs = rusqlite::params_from_iter(bind_values.iter());
@@ -703,10 +932,178 @@ impl StorageManager {
         self.with_writer(|conn| blobs::release_blob(conn, blake3_hash))
     }
 
+    /// Atomically mutates local messages and enqueues remote-sync outbox entries in one SQLite TX.
+    pub fn mutate_messages_and_enqueue_pending(
+        &self,
+        message_ids: &[String],
+        mutation: &MessageMutation,
+        pending_batches: &[(String, Option<String>, Vec<String>, MessageMutation)],
+    ) -> CoreResult<u64> {
+        if message_ids.is_empty() && pending_batches.is_empty() {
+            return Ok(0);
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let serialized_batches: Vec<(String, Option<String>, String, String)> = pending_batches
+            .iter()
+            .filter(|(_, _, rids, _)| !rids.is_empty())
+            .map(|(acc, fld, rids, mut_cmd)| {
+                Ok((
+                    acc.clone(),
+                    fld.clone(),
+                    to_json_string(rids)?,
+                    to_json_string(mut_cmd)?,
+                ))
+            })
+            .collect::<CoreResult<Vec<_>>>()?;
+
+        self.with_writer(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
+            let mutated_count = apply_mutations_in_tx(&tx, message_ids, mutation)?;
+            for (acc, fld, rids_json, mut_json) in &serialized_batches {
+                tx.execute(
+                    "INSERT INTO pending_mutations (
+                        account_id, folder_remote_id, remote_ids_json, mutation_json, attempts, last_error, created_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, 0, NULL, ?5)",
+                    params![acc, fld, rids_json, mut_json, now_ms],
+                )
+                .map_err(map_sqlite_err)?;
+            }
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(mutated_count)
+        })
+    }
+
     /// Removes all unreferenced blobs (`ref_count <= 0`) from SQLite and disk.
     pub fn prune_blobs(&self) -> CoreResult<u64> {
         self.with_writer(|conn| blobs::prune_blobs(conn, &self.inner.blobs_dir))
     }
+}
+
+fn apply_mutations_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    message_ids: &[String],
+    mutation: &MessageMutation,
+) -> CoreResult<u64> {
+    if message_ids.is_empty() {
+        return Ok(0);
+    }
+    let mut affected_folders = HashSet::new();
+    let mut mutated_count: u64 = 0;
+
+    for msg_id in message_ids {
+        let existing: Option<(String, String, String, String)> = tx
+            .query_row(
+                "SELECT account_id, folder_id, labels_json, raw_blake3_hash FROM messages WHERE id = ?1",
+                [msg_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?;
+
+        let Some((account_id, old_folder_id, labels_json, raw_hash)) = existing else {
+            continue;
+        };
+        affected_folders.insert(old_folder_id.clone());
+
+        match mutation {
+            MessageMutation::MarkRead(is_read) => {
+                tx.execute(
+                    "UPDATE messages SET is_read = ?2 WHERE id = ?1",
+                    params![msg_id, *is_read as i64],
+                )
+                .map_err(map_sqlite_err)?;
+            }
+            MessageMutation::MarkStarred(is_starred) => {
+                tx.execute(
+                    "UPDATE messages SET is_starred = ?2 WHERE id = ?1",
+                    params![msg_id, *is_starred as i64],
+                )
+                .map_err(map_sqlite_err)?;
+            }
+            MessageMutation::MoveToFolder { folder_id } => {
+                affected_folders.insert(folder_id.clone());
+                tx.execute(
+                    "UPDATE messages SET folder_id = ?2 WHERE id = ?1",
+                    params![msg_id, folder_id],
+                )
+                .map_err(map_sqlite_err)?;
+            }
+            MessageMutation::AddLabel(label) => {
+                let mut labels: Vec<String> = from_json_str(&labels_json)?;
+                if !labels.contains(label) {
+                    labels.push(label.clone());
+                    let new_json = to_json_string(&labels)?;
+                    tx.execute(
+                        "UPDATE messages SET labels_json = ?2 WHERE id = ?1",
+                        params![msg_id, new_json],
+                    )
+                    .map_err(map_sqlite_err)?;
+                }
+            }
+            MessageMutation::RemoveLabel(label) => {
+                let mut labels: Vec<String> = from_json_str(&labels_json)?;
+                let orig_len = labels.len();
+                labels.retain(|l| l != label);
+                if labels.len() != orig_len {
+                    let new_json = to_json_string(&labels)?;
+                    tx.execute(
+                        "UPDATE messages SET labels_json = ?2 WHERE id = ?1",
+                        params![msg_id, new_json],
+                    )
+                    .map_err(map_sqlite_err)?;
+                }
+            }
+            MessageMutation::Delete { permanent } => {
+                let trash_folder: Option<String> = if *permanent {
+                    None
+                } else {
+                    tx.query_row(
+                        "SELECT id FROM folders WHERE account_id = ?1 AND role = 'trash' LIMIT 1",
+                        [&account_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(map_sqlite_err)?
+                };
+
+                if let Some(trash_id) = trash_folder {
+                    if trash_id != old_folder_id {
+                        affected_folders.insert(trash_id.clone());
+                        tx.execute(
+                            "UPDATE messages SET folder_id = ?2 WHERE id = ?1",
+                            params![msg_id, trash_id],
+                        )
+                        .map_err(map_sqlite_err)?;
+                    }
+                } else {
+                    let att_hashes: Vec<String> = {
+                        let mut stmt = tx
+                            .prepare_cached(
+                                "SELECT blake3_hash FROM attachments WHERE message_id = ?1",
+                            )
+                            .map_err(map_sqlite_err)?;
+                        let rows = stmt
+                            .query_map([msg_id], |row| row.get(0))
+                            .map_err(map_sqlite_err)?;
+                        rows.collect::<Result<Vec<_>, _>>()
+                            .map_err(map_sqlite_err)?
+                    };
+                    tx.execute("DELETE FROM messages WHERE id = ?1", [msg_id])
+                        .map_err(map_sqlite_err)?;
+                    blobs::decrement_blob_if_exists(tx, &raw_hash)?;
+                    for att_hash in att_hashes {
+                        blobs::decrement_blob_if_exists(tx, &att_hash)?;
+                    }
+                }
+            }
+        }
+        mutated_count += 1;
+    }
+
+    recalculate_folder_counts(tx, &affected_folders)?;
+    Ok(mutated_count)
 }
 
 impl MailStorage for StorageManager {
@@ -1002,127 +1399,41 @@ impl MailStorage for StorageManager {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sqlite_err)?;
-            let mut affected_folders = HashSet::new();
-            let mut mutated_count: u64 = 0;
-
-            for msg_id in message_ids {
-                let existing: Option<(String, String, String, String)> = tx
-                    .query_row(
-                        "SELECT account_id, folder_id, labels_json, raw_blake3_hash FROM messages WHERE id = ?1",
-                        [msg_id],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                    )
-                    .optional()
-                    .map_err(map_sqlite_err)?;
-
-                let Some((account_id, old_folder_id, labels_json, raw_hash)) = existing else {
-                    continue;
-                };
-                affected_folders.insert(old_folder_id.clone());
-
-                match mutation {
-                    MessageMutation::MarkRead(is_read) => {
-                        tx.execute(
-                            "UPDATE messages SET is_read = ?2 WHERE id = ?1",
-                            params![msg_id, *is_read as i64],
-                        )
-                        .map_err(map_sqlite_err)?;
-                    }
-                    MessageMutation::MarkStarred(is_starred) => {
-                        tx.execute(
-                            "UPDATE messages SET is_starred = ?2 WHERE id = ?1",
-                            params![msg_id, *is_starred as i64],
-                        )
-                        .map_err(map_sqlite_err)?;
-                    }
-                    MessageMutation::MoveToFolder { folder_id } => {
-                        affected_folders.insert(folder_id.clone());
-                        tx.execute(
-                            "UPDATE messages SET folder_id = ?2 WHERE id = ?1",
-                            params![msg_id, folder_id],
-                        )
-                        .map_err(map_sqlite_err)?;
-                    }
-                    MessageMutation::AddLabel(label) => {
-                        let mut labels: Vec<String> = from_json_str(&labels_json)?;
-                        if !labels.contains(label) {
-                            labels.push(label.clone());
-                            let new_json = to_json_string(&labels)?;
-                            tx.execute(
-                                "UPDATE messages SET labels_json = ?2 WHERE id = ?1",
-                                params![msg_id, new_json],
-                            )
-                            .map_err(map_sqlite_err)?;
-                        }
-                    }
-                    MessageMutation::RemoveLabel(label) => {
-                        let mut labels: Vec<String> = from_json_str(&labels_json)?;
-                        let orig_len = labels.len();
-                        labels.retain(|l| l != label);
-                        if labels.len() != orig_len {
-                            let new_json = to_json_string(&labels)?;
-                            tx.execute(
-                                "UPDATE messages SET labels_json = ?2 WHERE id = ?1",
-                                params![msg_id, new_json],
-                            )
-                            .map_err(map_sqlite_err)?;
-                        }
-                    }
-                    MessageMutation::Delete { permanent } => {
-                        let trash_folder: Option<String> = if *permanent {
-                            None
-                        } else {
-                            tx.query_row(
-                                "SELECT id FROM folders WHERE account_id = ?1 AND role = 'trash' LIMIT 1",
-                                [&account_id],
-                                |row| row.get(0),
-                            )
-                            .optional()
-                            .map_err(map_sqlite_err)?
-                        };
-
-                        if let Some(trash_id) = trash_folder {
-                            if trash_id != old_folder_id {
-                                affected_folders.insert(trash_id.clone());
-                                tx.execute(
-                                    "UPDATE messages SET folder_id = ?2 WHERE id = ?1",
-                                    params![msg_id, trash_id],
-                                )
-                                .map_err(map_sqlite_err)?;
-                            }
-                        } else {
-                            let att_hashes: Vec<String> = {
-                                let mut stmt = tx
-                                    .prepare_cached(
-                                        "SELECT blake3_hash FROM attachments WHERE message_id = ?1",
-                                    )
-                                    .map_err(map_sqlite_err)?;
-                                let rows = stmt
-                                    .query_map([msg_id], |row| row.get(0))
-                                    .map_err(map_sqlite_err)?;
-                                rows.collect::<Result<Vec<_>, _>>()
-                                    .map_err(map_sqlite_err)?
-                            };
-                            tx.execute("DELETE FROM messages WHERE id = ?1", [msg_id])
-                                .map_err(map_sqlite_err)?;
-                            blobs::decrement_blob_if_exists(&tx, &raw_hash)?;
-                            for att_hash in att_hashes {
-                                blobs::decrement_blob_if_exists(&tx, &att_hash)?;
-                            }
-                        }
-                    }
-                }
-                mutated_count += 1;
-            }
-
-            recalculate_folder_counts(&tx, &affected_folders)?;
+            let mutated_count = apply_mutations_in_tx(&tx, message_ids, mutation)?;
             tx.commit().map_err(map_sqlite_err)?;
             Ok(mutated_count)
         })
     }
 
+    fn set_message_category(
+        &self,
+        message_ids: &[String],
+        category: MessageCategory,
+    ) -> CoreResult<u64> {
+        if message_ids.is_empty() {
+            return Ok(0);
+        }
+        let cat_str = serialize_enum(&category)?;
+        self.with_writer(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
+            let mut stmt = tx
+                .prepare_cached("UPDATE messages SET category = ?2 WHERE id = ?1 AND category != ?2")
+                .map_err(map_sqlite_err)?;
+            let mut updated = 0u64;
+            for id in message_ids {
+                updated += stmt.execute(params![id, cat_str]).map_err(map_sqlite_err)? as u64;
+            }
+            drop(stmt);
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(updated)
+        })
+    }
+
     fn store_blob(&self, bytes: &[u8]) -> CoreResult<String> {
-        self.with_writer(|conn| blobs::store_blob(conn, &self.inner.blobs_dir, bytes))
+        let prepared = blobs::prepare_blob(&self.inner.blobs_dir, bytes)?;
+        self.with_writer(|conn| blobs::commit_prepared_blob(conn, prepared, Some(bytes), true))
     }
 
     fn load_blob(&self, blake3_hash: &str) -> CoreResult<Vec<u8>> {

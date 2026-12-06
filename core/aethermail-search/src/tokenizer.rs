@@ -85,13 +85,59 @@ impl Tokenizer for JiebaTokenizer {
             if byte_from >= byte_to || byte_to > text.len() {
                 continue;
             }
+            let lowered = tok.word.to_lowercase();
             tokens.push(Token {
                 offset_from: byte_from,
                 offset_to: byte_to,
                 position: pos,
-                text: tok.word.to_lowercase(),
+                text: lowered.clone(),
                 position_length: 1,
             });
+            // Expand dotted hostnames/domains (e.g. `message.cmbchina.com` -> `cmbchina.com`,
+            // `message`, `cmbchina`, `com`) at the same token position so `from:cmbchina.com`
+            // matches subdomains without breaking PhraseQuery positions.
+            if lowered.contains('.') && lowered.bytes().any(|b| b.is_ascii_alphabetic()) {
+                let mut part_start = 0usize;
+                for (dot_idx, ch) in lowered.char_indices() {
+                    if ch == '.' {
+                        if dot_idx > part_start {
+                            let part = &lowered[part_start..dot_idx];
+                            if is_indexable_token(part) {
+                                tokens.push(Token {
+                                    offset_from: byte_from + part_start,
+                                    offset_to: byte_from + dot_idx,
+                                    position: pos,
+                                    text: part.to_string(),
+                                    position_length: 1,
+                                });
+                            }
+                        }
+                        let suffix = &lowered[dot_idx + 1..];
+                        if suffix.contains('.') && is_indexable_token(suffix) {
+                            tokens.push(Token {
+                                offset_from: byte_from + dot_idx + 1,
+                                offset_to: byte_to,
+                                position: pos,
+                                text: suffix.to_string(),
+                                position_length: 1,
+                            });
+                        }
+                        part_start = dot_idx + 1;
+                    }
+                }
+                if part_start < lowered.len() {
+                    let tail = &lowered[part_start..];
+                    if is_indexable_token(tail) {
+                        tokens.push(Token {
+                            offset_from: byte_from + part_start,
+                            offset_to: byte_to,
+                            position: pos,
+                            text: tail.to_string(),
+                            position_length: 1,
+                        });
+                    }
+                }
+            }
             pos += 1;
         }
 

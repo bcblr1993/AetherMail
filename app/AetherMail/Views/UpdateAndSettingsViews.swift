@@ -173,14 +173,39 @@ struct UpdateModalView: View {
     @ViewBuilder
     private var actionButtons: some View {
         switch updater.state {
-        case .checking, .downloading, .verifying, .installing:
+        case .checking, .downloading:
+            Button("取消") { updater.cancelUpdate() }
+                .buttonStyle(.bordered)
             Button("后台继续") { updater.isPresented = false }
                 .buttonStyle(.bordered)
-        case .available, .readyToInstall:
+        case .verifying, .installing:
+            Button("后台继续") { updater.isPresented = false }
+                .buttonStyle(.bordered)
+        case .available:
             Button("稍后") { updater.isPresented = false }
                 .buttonStyle(.bordered)
             Button("下载并安装更新") {
                 Task { await updater.downloadAndInstallUpdate() }
+            }
+            .buttonStyle(.borderedProminent)
+        case .readyToInstall:
+            Button("稍后") { updater.isPresented = false }
+                .buttonStyle(.bordered)
+            Button("立即安装并重启") {
+                Task { await updater.downloadAndInstallUpdate() }
+            }
+            .buttonStyle(.borderedProminent)
+        case .failed:
+            Button("关闭") { updater.isPresented = false }
+                .buttonStyle(.bordered)
+            if updater.lastAvailableManifest != nil {
+                Button("重试下载") {
+                    Task { await updater.downloadAndInstallUpdate() }
+                }
+                .buttonStyle(.bordered)
+            }
+            Button("重新检查") {
+                Task { await updater.checkForUpdates(userInitiated: true) }
             }
             .buttonStyle(.borderedProminent)
         default:
@@ -200,10 +225,15 @@ struct SettingsView: View {
     @State private var accountPendingRename: AccountConfig?
     @State private var renameDraft = ""
     @State private var accountPendingDelete: AccountConfig?
+    @State private var notificationsEnabled: Bool = NotificationService.shared.notificationsEnabled
 
     var body: some View {
         Form {
-            Section("自动同步") {
+            Section("自动同步与通知") {
+                Toggle("新邮件与验证码桌面通知", isOn: $notificationsEnabled)
+                    .onChange(of: notificationsEnabled) { _, newValue in
+                        NotificationService.shared.notificationsEnabled = newValue
+                    }
                 Toggle("启用 IMAP IDLE 实时秒级收信", isOn: $controller.idlePushEnabled)
                     .onChange(of: controller.idlePushEnabled) { _, _ in
                         Task { await controller.startIdleWatchersIfEnabled() }
@@ -311,7 +341,13 @@ struct SettingsView: View {
             Button("移除", role: .destructive) {
                 if let target = accountPendingDelete {
                     Task {
-                        await controller.inboxVM.deleteAccount(id: target.id, keychainStore: controller.keychainStore)
+                        try? await controller.coreClient.stopIdleWatch(accountId: target.id)
+                        await controller.inboxVM.deleteAccount(
+                            id: target.id,
+                            keychainStore: controller.keychainStore,
+                            avatarService: controller.avatarService
+                        )
+                        NotificationService.shared.updateDockBadge(unreadCount: controller.inboxVM.unreadTotalCount)
                     }
                 }
                 accountPendingDelete = nil

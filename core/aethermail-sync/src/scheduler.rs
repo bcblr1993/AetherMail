@@ -9,6 +9,12 @@ use tokio::task::JoinSet;
 
 use crate::{MailSyncCoordinator, OutboxEntry, RetryPolicy, SyncBatchOutcome, SyncOptions};
 
+const MAX_OUTBOX_ATTEMPTS: u32 = 5;
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Coordinates multi-account synchronization, outbox retries, and realtime CoreEvent emission.
 #[derive(Debug, Clone)]
 pub struct SyncScheduler {
@@ -38,32 +44,28 @@ impl SyncScheduler {
     ) -> CoreResult<()> {
         let id = account.id.clone();
         {
-            let mut list = self.accounts.lock().unwrap();
+            let mut list = lock_unpoisoned(&self.accounts);
             if let Some(pos) = list.iter().position(|(a, _, _)| a.id == id) {
                 list[pos] = (account, credentials, options);
             } else {
                 list.push((account, credentials, options));
             }
         }
-        self.statuses
-            .lock()
-            .unwrap()
+        lock_unpoisoned(&self.statuses)
             .entry(id)
             .or_insert(AccountStatus::Idle);
         Ok(())
     }
 
     pub fn account_status(&self, account_id: &str) -> AccountStatus {
-        self.statuses
-            .lock()
-            .unwrap()
+        lock_unpoisoned(&self.statuses)
             .get(account_id)
             .cloned()
             .unwrap_or(AccountStatus::Idle)
     }
 
     pub async fn sync_all_once(&self) -> CoreResult<Vec<(String, CoreResult<SyncBatchOutcome>)>> {
-        let registered = self.accounts.lock().unwrap().clone();
+        let registered = lock_unpoisoned(&self.accounts).clone();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut set = JoinSet::new();
 
@@ -72,10 +74,7 @@ impl SyncScheduler {
             let statuses = Arc::clone(&self.statuses);
             let tx_clone = tx.clone();
             let account_id = account.id.clone();
-            statuses
-                .lock()
-                .unwrap()
-                .insert(account_id.clone(), AccountStatus::Syncing);
+            lock_unpoisoned(&statuses).insert(account_id.clone(), AccountStatus::Syncing);
 
             set.spawn(async move {
                 let res = coord
@@ -88,7 +87,7 @@ impl SyncScheduler {
                         message: err.to_string(),
                     },
                 };
-                statuses.lock().unwrap().insert(account_id.clone(), new_status);
+                lock_unpoisoned(&statuses).insert(account_id.clone(), new_status);
                 (account_id, res)
             });
         }
@@ -104,7 +103,7 @@ impl SyncScheduler {
             }
         }
 
-        let mut ev_guard = self.events.lock().unwrap();
+        let mut ev_guard = lock_unpoisoned(&self.events);
         while let Ok(ev) = rx.try_recv() {
             ev_guard.push(ev);
         }
@@ -113,7 +112,7 @@ impl SyncScheduler {
     }
 
     pub fn enqueue_outbox(&self, entry: OutboxEntry) -> CoreResult<()> {
-        self.outbox.lock().unwrap().push(entry);
+        lock_unpoisoned(&self.outbox).push(entry);
         Ok(())
     }
 
@@ -122,7 +121,7 @@ impl SyncScheduler {
         policy: &RetryPolicy,
     ) -> CoreResult<Vec<(String, CoreResult<Option<String>>)>> {
         let items = {
-            let mut guard = self.outbox.lock().unwrap();
+            let mut guard = lock_unpoisoned(&self.outbox);
             std::mem::take(&mut *guard)
         };
 
@@ -138,19 +137,19 @@ impl SyncScheduler {
 
             match &res {
                 Ok(remote_id) => {
-                    self.events.lock().unwrap().push(CoreEvent::SendCompleted {
+                    lock_unpoisoned(&self.events).push(CoreEvent::SendCompleted {
                         account_id: entry.account.id.clone(),
                         remote_id: remote_id.clone(),
                         local_ref: entry.local_ref.clone(),
                     });
                 }
                 Err(err) => {
-                    self.events.lock().unwrap().push(CoreEvent::SendFailed {
+                    lock_unpoisoned(&self.events).push(CoreEvent::SendFailed {
                         account_id: entry.account.id.clone(),
                         local_ref: entry.local_ref.clone(),
                         error: err.to_string(),
                     });
-                    if err.is_retryable() {
+                    if err.is_retryable() && entry.attempts < MAX_OUTBOX_ATTEMPTS {
                         requeue.push(entry.clone());
                     }
                 }
@@ -159,14 +158,14 @@ impl SyncScheduler {
         }
 
         if !requeue.is_empty() {
-            self.outbox.lock().unwrap().extend(requeue);
+            lock_unpoisoned(&self.outbox).extend(requeue);
         }
 
         Ok(results)
     }
 
     pub fn drain_events(&self) -> Vec<CoreEvent> {
-        let mut guard = self.events.lock().unwrap();
+        let mut guard = lock_unpoisoned(&self.events);
         std::mem::take(&mut *guard)
     }
 }

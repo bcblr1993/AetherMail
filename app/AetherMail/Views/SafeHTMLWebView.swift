@@ -5,6 +5,7 @@ import WebKit
 
 final class ScrollForwardingWKWebView: WKWebView {
     var onWidthChanged: (() -> Void)?
+    var hasHorizontalOverflow: Bool = false
     private var lastMeasuredWidth: CGFloat = 0
 
     func enclosingHostScrollView() -> NSScrollView? {
@@ -21,7 +22,7 @@ final class ScrollForwardingWKWebView: WKWebView {
     override func scrollWheel(with event: NSEvent) {
         let dx = abs(event.scrollingDeltaX)
         let dy = abs(event.scrollingDeltaY)
-        if dx > dy * 1.5 && dx > 0.5 {
+        if hasHorizontalOverflow && dx > dy * 2.0 && dx > 1.0 {
             super.scrollWheel(with: event)
             return
         }
@@ -73,12 +74,27 @@ struct SafeHTMLWebView: NSViewRepresentable {
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
+        let isDark = colorScheme == .dark
+        let coord = context.coordinator
+        if coord.lastRawHTML == html,
+           coord.lastBlockRemoteImages == blockRemoteImages,
+           coord.lastInlineAttachments == inlineAttachments,
+           coord.lastIsDark == isDark {
+            return
+        }
+        coord.lastRawHTML = html
+        coord.lastBlockRemoteImages = blockRemoteImages
+        coord.lastInlineAttachments = inlineAttachments
+        coord.lastIsDark = isDark
+
         let sanitized = sanitizer.sanitize(html, blockRemoteImages: blockRemoteImages)
         let resolvedHTML = sanitizer.resolveInlineCIDs(in: sanitized.html, attachments: inlineAttachments)
-        let isDark = colorScheme == .dark
         let wrapped = Self.wrapDocument(resolvedHTML, isDark: isDark, blockRemoteImages: blockRemoteImages)
-        if context.coordinator.lastLoadedHTML != wrapped {
-            context.coordinator.lastLoadedHTML = wrapped
+        if coord.lastLoadedHTML != wrapped {
+            coord.lastLoadedHTML = wrapped
+            if let forwarding = webView as? ScrollForwardingWKWebView {
+                forwarding.hasHorizontalOverflow = false
+            }
             webView.loadHTMLString(wrapped, baseURL: nil)
         }
     }
@@ -100,6 +116,9 @@ struct SafeHTMLWebView: NSViewRepresentable {
             html, body {
               margin: 0;
               padding: 0;
+              height: auto;
+              min-height: 0;
+              max-height: none;
               overflow-y: hidden;
               overflow-x: auto;
               font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
@@ -113,6 +132,8 @@ struct SafeHTMLWebView: NSViewRepresentable {
               padding: 4px 2px 16px 2px;
               box-sizing: border-box;
               width: 100%;
+              height: auto;
+              overflow: visible;
             }
             a { color: \(linkColor); }
             blockquote {
@@ -125,11 +146,29 @@ struct SafeHTMLWebView: NSViewRepresentable {
               font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
               font-size: 12px;
             }
-            table { max-width: 100%; border-collapse: collapse; }
-            img { max-width: 100%; height: auto; border-radius: 8px; }
+            table { border-collapse: collapse; }
+            img { max-width: 100%; height: auto; border-radius: 6px; }
           </style>
         </head>
-        <body><div id="__aether_root">\(bodyHTML)</div></body>
+        <body><div id="__aether_root">\(bodyHTML)</div>
+        <style>
+          html, body {
+            height: auto !important;
+            min-height: 0 !important;
+            max-height: none !important;
+            overflow-y: hidden !important;
+            overflow-x: auto !important;
+            position: static !important;
+          }
+          #__aether_root {
+            height: auto !important;
+            min-height: 0 !important;
+            max-height: none !important;
+            overflow-y: visible !important;
+            position: static !important;
+          }
+        </style>
+        </body>
         </html>
         """
     }
@@ -138,6 +177,10 @@ struct SafeHTMLWebView: NSViewRepresentable {
         let sanitizer: HTMLSanitizer
         @Binding var contentHeight: CGFloat
         var lastLoadedHTML: String = ""
+        var lastRawHTML: String?
+        var lastBlockRemoteImages: Bool?
+        var lastInlineAttachments: [InlineAttachmentPayload]?
+        var lastIsDark: Bool = false
         private var pendingMeasureTask: Task<Void, Never>?
         private var resizeMeasureTask: Task<Void, Never>?
 
@@ -160,26 +203,68 @@ struct SafeHTMLWebView: NSViewRepresentable {
 
         @MainActor
         func measureContentHeight(in webView: WKWebView) {
+            let darkFixJS = lastIsDark ? """
+              try {
+                const parseRGB = (c) => {
+                  const m = c && c.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
+                  if (!m) return null;
+                  const a = m[4] !== undefined ? parseFloat(m[4]) : 1;
+                  return { r: +m[1], g: +m[2], b: +m[3], a };
+                };
+                const lum = (c) => (0.299 * c.r + 0.587 * c.g + 0.114 * c.b) / 255;
+                if (root) {
+                  const nodes = root.querySelectorAll('*');
+                  const limit = Math.min(nodes.length, 600);
+                  for (let i = 0; i < limit; i++) {
+                    const el = nodes[i];
+                    const cs = getComputedStyle(el);
+                    const bg = parseRGB(cs.backgroundColor);
+                    const fg = parseRGB(cs.color);
+                    if (bg && bg.a > 0.5 && lum(bg) > 0.72 && fg && lum(fg) > 0.65) {
+                      el.style.setProperty('color', '#111827', 'important');
+                    } else if ((!bg || bg.a < 0.15) && fg && lum(fg) < 0.25 && !el.closest('[bgcolor]')) {
+                      el.style.setProperty('color', '#E5E7EB', 'important');
+                    }
+                  }
+                }
+              } catch (_) {}
+            """ : ""
             let js = """
             (() => {
               const root = document.getElementById('__aether_root');
-              if (!root) return Math.max(document.body ? document.body.scrollHeight : 0, 120);
-              const rectH = root.getBoundingClientRect().height || 0;
-              return Math.max(root.scrollHeight || 0, root.offsetHeight || 0, rectH);
+              \(darkFixJS)
+              const rectH = root ? (root.getBoundingClientRect().height || 0) : 0;
+              const rootScroll = root ? (root.scrollHeight || 0) : 0;
+              const rootOffset = root ? (root.offsetHeight || 0) : 0;
+              const bodyScroll = document.body ? (document.body.scrollHeight || 0) : 0;
+              const docScroll = document.documentElement ? (document.documentElement.scrollHeight || 0) : 0;
+              const h = Math.max(rootScroll, rootOffset, rectH, bodyScroll, docScroll);
+              const docW = document.documentElement ? (document.documentElement.scrollWidth - document.documentElement.clientWidth) : 0;
+              const bodyW = document.body ? (document.body.scrollWidth - document.body.clientWidth) : 0;
+              return [h, docW > 2 || bodyW > 2];
             })()
             """
             webView.evaluateJavaScript(js) { result, _ in
+                let arr = result as? [Any]
                 let raw: CGFloat?
-                if let h = result as? CGFloat {
+                if let h = arr?.first as? CGFloat {
+                    raw = h
+                } else if let n = arr?.first as? NSNumber {
+                    raw = CGFloat(truncating: n)
+                } else if let h = result as? CGFloat {
                     raw = h
                 } else if let n = result as? NSNumber {
                     raw = CGFloat(truncating: n)
                 } else {
                     raw = nil
                 }
+                let horiz = (arr?.count ?? 0) > 1 ? ((arr?[1] as? Bool) ?? false) : false
                 guard let h = raw, h > 20 else { return }
-                let clamped = max(120, min(ceil(h) + 24, 40_000))
+                let clamped = max(120, min(ceil(h) + 24, 200_000))
                 Task { @MainActor in
+                    if let forwarding = webView as? ScrollForwardingWKWebView {
+                        forwarding.hasHorizontalOverflow = horiz
+                    }
                     if abs(clamped - self.contentHeight) > 1 {
                         self.contentHeight = clamped
                     }
@@ -237,30 +322,49 @@ struct SafeHTMLWebView: NSViewRepresentable {
 final class AttachmentQuickLookController: NSObject, @preconcurrency QLPreviewPanelDataSource {
     static let shared = AttachmentQuickLookController()
     private var previewURL: URL?
+    private var previewDir: URL?
 
-    func preview(filename: String, data: Data) {
+    @discardableResult
+    func preview(filename: String, data: Data) -> Bool {
+        if let oldDir = previewDir {
+            try? FileManager.default.removeItem(at: oldDir)
+            previewDir = nil
+        }
         let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("aethermail-quicklook", isDirectory: true)
-        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        let safeName = (filename as NSString).lastPathComponent
-        let targetURL = tempDir.appendingPathComponent(safeName.isEmpty ? "attachment" : safeName)
-        try? data.write(to: targetURL)
-        self.previewURL = targetURL
+            .appendingPathComponent("aethermail-quicklook/\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            let safeName = (filename as NSString).lastPathComponent
+            let targetURL = tempDir.appendingPathComponent(safeName.isEmpty ? "attachment" : safeName)
+            try data.write(to: targetURL, options: .atomic)
+            self.previewDir = tempDir
+            self.previewURL = targetURL
+        } catch {
+            try? FileManager.default.removeItem(at: tempDir)
+            return false
+        }
 
         if let panel = QLPreviewPanel.shared() {
             panel.dataSource = self
             panel.reloadData()
             panel.makeKeyAndOrderFront(nil)
         }
+        return true
     }
 
-    func saveWithPanel(filename: String, data: Data) {
+    @discardableResult
+    func saveWithPanel(filename: String, data: Data) -> String? {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = filename
         panel.canCreateDirectories = true
         if panel.runModal() == .OK, let dest = panel.url {
-            try? data.write(to: dest)
+            do {
+                try data.write(to: dest, options: .atomic)
+            } catch {
+                return error.localizedDescription
+            }
         }
+        return nil
     }
 
     func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {

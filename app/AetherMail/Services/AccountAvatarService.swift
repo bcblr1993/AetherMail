@@ -71,17 +71,19 @@ public final class AccountAvatarService {
     }
 
     public func cachedImage(for account: AccountConfig) -> NSImage? {
-        let key = account.id
-        if let img = memoryCache[key] {
-            return img
+        memoryCache[account.id]
+    }
+
+    public func removeAvatarCache(forAccountId accountId: String) {
+        memoryCache.removeValue(forKey: accountId)
+        attemptedKeys.remove(accountId)
+        defaults.removeObject(forKey: "AetherMail.AvatarURL.\(accountId)")
+        if let files = try? FileManager.default.contentsOfDirectory(at: diskCacheDir, includingPropertiesForKeys: nil) {
+            let prefix = "\(accountId)-"
+            for url in files where url.lastPathComponent.hasPrefix(prefix) {
+                try? FileManager.default.removeItem(at: url)
+            }
         }
-        let diskURL = diskFileURL(for: account)
-        if let data = try? Data(contentsOf: diskURL),
-           let img = NSImage(data: data) {
-            memoryCache[key] = img
-            return img
-        }
-        return nil
     }
 
     public func loadAvatarIfNeeded(for account: AccountConfig) async {
@@ -89,8 +91,10 @@ public final class AccountAvatarService {
         if memoryCache[key] != nil || attemptedKeys.contains(key) {
             return
         }
-        if let disk = cachedImage(for: account) {
-            memoryCache[key] = disk
+        let diskURL = diskFileURL(for: account)
+        if let data = try? Data(contentsOf: diskURL),
+           let diskImg = NSImage(data: data) {
+            memoryCache[key] = diskImg
             return
         }
         attemptedKeys.insert(key)
@@ -109,7 +113,7 @@ public final class AccountAvatarService {
             return
         }
         memoryCache[key] = image
-        try? data.write(to: diskFileURL(for: account), options: .atomic)
+        try? data.write(to: diskURL, options: .atomic)
     }
 
     private func diskFileURL(for account: AccountConfig) -> URL {

@@ -5,6 +5,7 @@ import UserNotifications
 @MainActor
 public final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
     public static let shared = NotificationService()
+    private nonisolated static let notificationsEnabledKey = "AetherMail.NotificationsEnabled"
     private nonisolated static let otpCategoryId = "AETHERMAIL_OTP_CATEGORY"
     private nonisolated static let mailCategoryId = "AETHERMAIL_MAIL_CATEGORY"
     private nonisolated static let copyOtpActionId = "COPY_OTP_ACTION"
@@ -13,6 +14,18 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
     public var onOpenMessage: (@MainActor (String) -> Void)?
     public var onMarkRead: (@MainActor (String) -> Void)?
     private var notifiedMessageIds: Set<String> = []
+
+    public var notificationsEnabled: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: Self.notificationsEnabledKey) == nil {
+                return true
+            }
+            return UserDefaults.standard.bool(forKey: Self.notificationsEnabledKey)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Self.notificationsEnabledKey)
+        }
+    }
 
     private override init() {
         super.init()
@@ -58,6 +71,7 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
     }
 
     public func notifyOtpDetected(code: String, serviceName: String?, messageId: String) async {
+        guard notificationsEnabled else { return }
         guard Bundle.main.bundleIdentifier != nil else { return }
         notifiedMessageIds.insert(messageId)
         let content = UNMutableNotificationContent()
@@ -86,6 +100,7 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
         accountName: String?,
         messageId: String
     ) async {
+        guard notificationsEnabled else { return }
         guard Bundle.main.bundleIdentifier != nil else { return }
         guard !notifiedMessageIds.contains(messageId) else { return }
         notifiedMessageIds.insert(messageId)

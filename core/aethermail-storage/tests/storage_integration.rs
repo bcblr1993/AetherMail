@@ -799,3 +799,65 @@ fn st06_pending_mutations_queue_and_migration_v2() {
     assert_eq!(storage.count_pending_mutations(Some("acc-pend")).expect("pend gone"), 0);
     assert_eq!(storage.count_pending_mutations(Some("acc-other")).expect("other intact"), 1);
 }
+
+#[test]
+fn st07_resync_refcount_invariance_delete_folder_cleanup_and_atomic_pending() {
+    let dir = TestDir::new("st07-refcount-atomic");
+    let storage = StorageManager::open(dir.path()).expect("open storage");
+
+    let acc = make_account("acc-rc", "rc@example.com", ProviderKind::QQ);
+    let fld = make_folder("acc-rc::Sent", "acc-rc", "Sent", FolderRole::Sent);
+    storage.upsert_account(&acc).expect("acc");
+    storage.upsert_folder(&fld).expect("fld");
+
+    let raw = b"From: me@qq.com\r\nSubject: Sent copy\r\n\r\nPayload".repeat(10);
+    let att_v1 = b"attachment-v1".repeat(20);
+    let att_v2 = b"attachment-v2".repeat(20);
+
+    let raw_h = storage.ensure_blob_exists(&raw).expect("ensure raw");
+    let att1_h = storage.ensure_blob_exists(&att_v1).expect("ensure att1");
+    assert_eq!(storage.blob_ref_count(&raw_h).expect("rc0"), Some(0));
+
+    let mut msg = make_message("acc-rc::Sent::1", "acc-rc", "acc-rc::Sent", Utc::now());
+    msg.summary.remote_id = "1".to_string();
+    msg.raw_blake3_hash = raw_h.clone();
+    msg.attachments = vec![make_attachment("att-1", "acc-rc::Sent::1", "v1.bin", &att_v1)];
+    msg.summary.has_attachments = true;
+
+    // Repeated re-sync upserts must keep ref_count == 1 (never 3!)
+    storage.upsert_messages_with_refcount(&[msg.clone()], true).expect("upsert 1");
+    storage.upsert_messages_with_refcount(&[msg.clone()], true).expect("upsert 2");
+    storage.upsert_messages_with_refcount(&[msg.clone()], true).expect("upsert 3");
+    assert_eq!(storage.blob_ref_count(&raw_h).expect("raw rc"), Some(1));
+    assert_eq!(storage.blob_ref_count(&att1_h).expect("att1 rc"), Some(1));
+
+    // Atomic mutate + enqueue pending_mutations, then re-sync preserves local is_read
+    storage
+        .mutate_messages_and_enqueue_pending(
+            &["acc-rc::Sent::1".to_string()],
+            &MessageMutation::MarkRead(true),
+            &[(
+                "acc-rc".to_string(),
+                Some("Sent".to_string()),
+                vec!["1".to_string()],
+                MessageMutation::MarkRead(true),
+            )],
+        )
+        .expect("atomic mutate+enqueue");
+    assert_eq!(storage.count_pending_mutations(Some("acc-rc")).expect("pend"), 1);
+
+    // Server still claims is_read=false, but preserve_pending_local_state=true keeps local is_read=true;
+    // also update attachments to att_v2 and verify att_v1 drops to ref_count=0.
+    let att2_h = storage.ensure_blob_exists(&att_v2).expect("ensure att2");
+    msg.summary.is_read = false;
+    msg.attachments = vec![make_attachment("att-2", "acc-rc::Sent::1", "v2.bin", &att_v2)];
+    storage.upsert_messages_with_refcount(&[msg], true).expect("re-upsert");
+    assert!(storage.get_message("acc-rc::Sent::1").expect("get").summary.is_read);
+    assert_eq!(storage.blob_ref_count(&att1_h).expect("att1 released"), Some(0));
+    assert_eq!(storage.blob_ref_count(&att2_h).expect("att2 active"), Some(1));
+
+    // delete_folder must decrement remaining blobs and prune them from disk
+    storage.delete_folder("acc-rc::Sent").expect("delete_folder");
+    assert!(!storage.blob_exists(&raw_h).expect("raw pruned"));
+    assert!(!storage.blob_exists(&att2_h).expect("att2 pruned"));
+}

@@ -22,7 +22,7 @@ struct SearchModalView: View {
                 HStack(spacing: 10) {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(Color.accentColor)
-                    TextField("搜索主题、正文、发件人、单号、发票…（支持 from: / has:attachment）", text: Binding(
+                    TextField("搜索主题、正文、发件人、单号、发票…（支持 from: / has:attachment / is:unread）", text: Binding(
                         get: { searchVM.query },
                         set: { searchVM.updateQuery($0) }
                     ))
@@ -36,6 +36,17 @@ struct SearchModalView: View {
                         } else {
                             Task { await searchVM.executeSearchNow() }
                         }
+                    }
+
+                    if !searchVM.query.isEmpty {
+                        Button {
+                            searchVM.clearQuery()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("清空搜索")
                     }
 
                     Text("\(searchVM.tookMs) ms")
@@ -95,26 +106,34 @@ struct SearchModalView: View {
                     }
                     .frame(maxWidth: .infinity, minHeight: 180)
                 } else {
-                    ScrollView {
-                        LazyVStack(spacing: 4) {
-                            ForEach(Array(searchVM.results.enumerated()), id: \.element.id) { idx, hit in
-                                Button {
-                                    Task {
-                                        await searchVM.selectResult(hit, onJump: onSelectMessage)
+                    ScrollViewReader { hitProxy in
+                        ScrollView {
+                            LazyVStack(spacing: 4) {
+                                ForEach(Array(searchVM.results.enumerated()), id: \.element.id) { idx, hit in
+                                    Button {
+                                        Task {
+                                            await searchVM.selectResult(hit, onJump: onSelectMessage)
+                                        }
+                                    } label: {
+                                        SearchHitRow(
+                                            hit: hit,
+                                            providerColor: accounts.first(where: { $0.id == hit.message.accountId })?.provider.badgeColor ?? .gray,
+                                            isHighlighted: idx == highlightedIndex
+                                        )
                                     }
-                                } label: {
-                                    SearchHitRow(
-                                        hit: hit,
-                                        providerColor: accounts.first(where: { $0.id == hit.message.accountId })?.provider.badgeColor ?? .gray,
-                                        isHighlighted: idx == highlightedIndex
-                                    )
+                                    .id(idx)
+                                    .buttonStyle(.plain)
                                 }
-                                .buttonStyle(.plain)
+                            }
+                            .padding(8)
+                        }
+                        .frame(maxHeight: 340)
+                        .onChange(of: highlightedIndex) { _, newIdx in
+                            withAnimation(.easeInOut(duration: 0.1)) {
+                                hitProxy.scrollTo(newIdx)
                             }
                         }
-                        .padding(8)
                     }
-                    .frame(maxHeight: 340)
                 }
 
                 Divider()
@@ -154,7 +173,9 @@ struct SearchModalView: View {
         }
         .onAppear {
             isInputFocused = true
-            Task { await searchVM.executeSearchNow() }
+            if !searchVM.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Task { await searchVM.executeSearchNow() }
+            }
         }
     }
 }
@@ -272,6 +293,8 @@ struct AddAccountModalView: View {
     @State private var progressStage: String?
     @State private var errorSummary: String?
     @State private var errorHint: String?
+    @State private var activeOAuthServer: OAuthLoopbackServer?
+    @State private var connectTask: Task<Void, Never>?
 
     private let quickProviders: [(ProviderKind, String, String)] = [
         (.gmail, "Gmail", "应用密码 / OAuth2"),
@@ -350,9 +373,12 @@ struct AddAccountModalView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Button("✕") { isPresented = false }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+            Button("✕") {
+                cancelPendingConnect()
+                isPresented = false
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
         }
     }
 
@@ -546,6 +572,7 @@ struct AddAccountModalView: View {
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Button("← 返回聚合向导") {
+                    cancelPendingConnect()
                     step = .hub
                     clearErrors()
                 }
@@ -688,8 +715,15 @@ struct AddAccountModalView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                if isSubmitting {
+                    Button("取消") {
+                        cancelPendingConnect()
+                    }
+                    .buttonStyle(.bordered)
+                }
                 Button(authMode == .browserPkce ? "打开浏览器授权并接入" : "验证连接并开始收信") {
-                    Task { await saveAndSyncAccount(provider: provider, brandName: brandName) }
+                    connectTask?.cancel()
+                    connectTask = Task { await saveAndSyncAccount(provider: provider, brandName: brandName) }
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(isSubmitting || !canSubmit(provider: provider))
@@ -796,6 +830,15 @@ struct AddAccountModalView: View {
         progressStage = nil
     }
 
+    private func cancelPendingConnect() {
+        activeOAuthServer?.cancel()
+        activeOAuthServer = nil
+        connectTask?.cancel()
+        connectTask = nil
+        isSubmitting = false
+        progressStage = nil
+    }
+
     private func canSubmit(provider: ProviderKind) -> Bool {
         if authMode == .browserPkce {
             return !oauthClientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -848,6 +891,12 @@ struct AddAccountModalView: View {
                 progressStage = "① 正在拉起浏览器完成 OAuth2 授权…"
 
                 let server = try await OAuthLoopbackServer()
+                activeOAuthServer = server
+                defer {
+                    if activeOAuthServer === server {
+                        activeOAuthServer = nil
+                    }
+                }
                 let begin = try await coreClient.beginOAuth2Pkce(
                     provider: provider,
                     clientId: cid,
@@ -858,9 +907,9 @@ struct AddAccountModalView: View {
                     NSWorkspace.shared.open(authURL)
                 }
                 let callback = try await server.waitForCallback(timeoutSeconds: 180)
-                if let returnedState = callback.state, returnedState != begin.state {
+                guard let returnedState = callback.state, returnedState == begin.state else {
                     errorSummary = "OAuth2 授权状态校验失败"
-                    errorHint = "回调的 state 与发起请求不匹配，请重新发起浏览器授权。"
+                    errorHint = "回调的 state 缺失或与发起请求不匹配，请重新发起浏览器授权。"
                     return
                 }
                 let tokenRes = try await coreClient.completeOAuth2Pkce(
@@ -871,6 +920,7 @@ struct AddAccountModalView: View {
                     redirectUri: server.redirectURI,
                     tokenUrlOverride: nil
                 )
+                var savedCustomAvatar = false
                 if let profile = await OAuthProfileFetcher.fetchUserInfo(accessToken: tokenRes.accessToken, provider: provider) {
                     if resolvedEmail.isEmpty {
                         resolvedEmail = profile.email
@@ -880,14 +930,17 @@ struct AddAccountModalView: View {
                     }
                     if let pic = profile.pictureURL {
                         avatarService?.saveCustomAvatarURL(pic, forAccountId: accountId)
+                        savedCustomAvatar = true
                     }
                 }
                 guard !resolvedEmail.isEmpty else {
+                    if savedCustomAvatar { avatarService?.removeAvatarCache(forAccountId: accountId) }
                     errorSummary = "未能自动读取邮箱地址"
                     errorHint = "请在上方手动填写你的邮箱地址后再试。"
                     return
                 }
                 if allConnectedAccounts.contains(where: { $0.email.caseInsensitiveCompare(resolvedEmail) == .orderedSame }) {
+                    if savedCustomAvatar { avatarService?.removeAvatarCache(forAccountId: accountId) }
                     errorSummary = "该邮箱（\(resolvedEmail)）已经接入过"
                     errorHint = "如需重命名，可在左侧边栏右键该邮箱选择「重命名邮箱…」。"
                     return
@@ -936,6 +989,7 @@ struct AddAccountModalView: View {
                 // Roll back failed connection so user doesn't end up with broken zombie accounts.
                 try? await coreClient.deleteAccount(accountId: accountId)
                 try? keychainStore.deleteCredential(accountId: accountId)
+                avatarService?.removeAvatarCache(forAccountId: accountId)
                 throw error
             }
 
@@ -964,7 +1018,7 @@ struct ComposeModalView: View {
                 Text("新邮件")
                     .font(.headline)
                 Spacer()
-                Button("✕") { composeVM.isPresented = false }
+                Button("✕") { composeVM.closeAndPreserveDraftIfNeeded() }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             }
@@ -1090,11 +1144,15 @@ struct ComposeModalView: View {
                     let accountsSnapshot = composeVM.availableAccounts
                     composeVM.queueSend { accountId in
                         let acc = accountsSnapshot.first(where: { $0.id == accountId })
-                        if acc?.authKind == .oauth2Pkce,
-                           let tokens = try? ks.loadOAuthTokens(accountId: accountId) {
+                        if acc?.authKind == .oauth2Pkce {
+                            guard let tokens = try ks.loadOAuthTokens(accountId: accountId) else {
+                                throw CoreClientError.rpcError(RpcError(code: .authError, message: "发件账号 OAuth2 授权凭据缺失，请重新授权", retryable: false))
+                            }
                             return .oauth2(accessToken: tokens.accessToken, refreshToken: tokens.refreshToken, expiresAt: tokens.expiresAt, scope: tokens.scope)
                         }
-                        let pwd = (try? ks.loadPassword(accountId: accountId)) ?? ""
+                        guard let pwd = try ks.loadPassword(accountId: accountId), !pwd.isEmpty else {
+                            throw CoreClientError.rpcError(RpcError(code: .authError, message: "发件账号缺少钥匙串密码凭据，请重新接入", retryable: false))
+                        }
                         return .password(username: acc?.email ?? accountId, secret: pwd)
                     }
                     if composeVM.errorMessage == nil {
@@ -1115,9 +1173,12 @@ struct ComposeModalView: View {
         panel.canChooseDirectories = false
         if panel.runModal() == .OK {
             for url in panel.urls {
-                if let data = try? Data(contentsOf: url) {
+                do {
+                    let data = try Data(contentsOf: url)
                     let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
                     composeVM.addAttachment(filename: url.lastPathComponent, contentType: mime, data: data)
+                } catch {
+                    composeVM.errorMessage = "读取附件「\(url.lastPathComponent)」失败：\(error.localizedDescription)"
                 }
             }
         }
@@ -1140,12 +1201,18 @@ struct RulesWorkspaceView: View {
     }
 
     @State private var showCreateSheet = false
+    @State private var editingRule: RuleDefinition?
     @State private var newRuleName = ""
     @State private var newMatchValue = ""
     @State private var newRuleField: RuleField = .subject
     @State private var newRuleOp: RuleOperator = .contains
     @State private var newActionKind: RuleActionKind = .addLabel
     @State private var newLabelName = "重点"
+    @State private var formError: String?
+
+    private var needsMatchValue: Bool {
+        newRuleOp != .isTrue && newRuleOp != .isFalse
+    }
 
     var body: some View {
         ScrollView {
@@ -1159,14 +1226,15 @@ struct RulesWorkspaceView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("+ 新建规则") { showCreateSheet = true }
-                        .buttonStyle(.bordered)
+                    Button("+ 新建规则") {
+                        resetRuleForm()
+                        showCreateSheet = true
+                    }
+                    .buttonStyle(.bordered)
 
                     Button("对历史邮件补跑规则") {
                         Task {
-                            for rule in rulesVM.rules where rule.enabled {
-                                await rulesVM.triggerBackfill(ruleId: rule.id, dryRun: false)
-                            }
+                            await rulesVM.runAllEnabledBackfill()
                             await onBackfillApplied()
                         }
                     }
@@ -1190,8 +1258,18 @@ struct RulesWorkspaceView: View {
                         RuleCardView(
                             rule: rule,
                             onToggle: { Task { await rulesVM.toggleRule(id: rule.id) } },
+                            onEdit: {
+                                populateRuleForm(from: rule)
+                                showCreateSheet = true
+                            },
                             onDelete: { Task { await rulesVM.deleteRule(id: rule.id) } },
-                            onBackfill: { Task { await rulesVM.triggerBackfill(ruleId: rule.id, dryRun: true) } }
+                            onDryRun: { Task { await rulesVM.triggerBackfill(ruleId: rule.id, dryRun: true) } },
+                            onApplyNow: {
+                                Task {
+                                    await rulesVM.triggerBackfill(ruleId: rule.id, dryRun: false)
+                                    await onBackfillApplied()
+                                }
+                            }
                         )
                     }
                 }
@@ -1201,7 +1279,7 @@ struct RulesWorkspaceView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .sheet(isPresented: $showCreateSheet) {
             VStack(alignment: .leading, spacing: 12) {
-                Text("新建自动化规则")
+                Text(editingRule == nil ? "新建自动化规则" : "编辑自动化规则")
                     .font(.headline)
                 TextField("规则名称", text: $newRuleName)
                     .textFieldStyle(.roundedBorder)
@@ -1210,20 +1288,33 @@ struct RulesWorkspaceView: View {
                     Text("主题").tag(RuleField.subject)
                     Text("发件人").tag(RuleField.fromAddress)
                     Text("发件域名").tag(RuleField.fromDomain)
+                    Text("收件人").tag(RuleField.toAddress)
                     Text("正文").tag(RuleField.bodyText)
                     Text("智能分类 (otp/bill/logistics)").tag(RuleField.category)
                     Text("包含附件").tag(RuleField.hasAttachment)
                 }
+                .onChange(of: newRuleField) { _, field in
+                    if field == .hasAttachment && newRuleOp != .isTrue && newRuleOp != .isFalse {
+                        newRuleOp = .isTrue
+                    }
+                }
 
                 Picker("匹配方式", selection: $newRuleOp) {
                     Text("包含").tag(RuleOperator.contains)
+                    Text("不包含").tag(RuleOperator.notContains)
                     Text("等于").tag(RuleOperator.equals)
+                    Text("不等于").tag(RuleOperator.notEquals)
+                    Text("开头为").tag(RuleOperator.startsWith)
+                    Text("结尾为").tag(RuleOperator.endsWith)
                     Text("正则").tag(RuleOperator.matchesRegex)
                     Text("为真 (是)").tag(RuleOperator.isTrue)
+                    Text("为假 (否)").tag(RuleOperator.isFalse)
                 }
 
-                TextField("匹配值", text: $newMatchValue)
-                    .textFieldStyle(.roundedBorder)
+                if needsMatchValue {
+                    TextField("匹配值（例如：发票、@github.com）", text: $newMatchValue)
+                        .textFieldStyle(.roundedBorder)
+                }
 
                 Picker("执行动作", selection: $newActionKind) {
                     ForEach(RuleActionKind.allCases, id: \.self) { kind in
@@ -1236,17 +1327,38 @@ struct RulesWorkspaceView: View {
                         .textFieldStyle(.roundedBorder)
                 }
 
+                if let formError {
+                    Text(formError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+
                 HStack {
                     Spacer()
-                    Button("取消") { showCreateSheet = false }
+                    Button("取消") {
+                        resetRuleForm()
+                        showCreateSheet = false
+                    }
                     Button("保存规则") {
+                        let trimmedName = newRuleName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let trimmedVal = newMatchValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if needsMatchValue && trimmedVal.isEmpty {
+                            formError = "请填写匹配值，或将匹配方式改为「为真 / 为假」"
+                            return
+                        }
+                        if newRuleOp == .matchesRegex, (try? NSRegularExpression(pattern: trimmedVal)) == nil {
+                            formError = "正则表达式语法无效"
+                            return
+                        }
+                        let finalValue = needsMatchValue ? trimmedVal : (newRuleOp == .isTrue ? "true" : "false")
                         let condition = RuleConditionGroup(
                             op: .and,
-                            predicates: [RulePredicate(field: newRuleField, operatorKind: newRuleOp, value: newMatchValue)]
+                            predicates: [RulePredicate(field: newRuleField, operatorKind: newRuleOp, value: finalValue)]
                         )
+                        let cleanLabel = newLabelName.trimmingCharacters(in: .whitespacesAndNewlines)
                         let action: RuleAction = {
                             switch newActionKind {
-                            case .addLabel: return .addLabel(label: newLabelName.isEmpty ? "重点" : newLabelName)
+                            case .addLabel: return .addLabel(label: cleanLabel.isEmpty ? "重点" : cleanLabel)
                             case .markRead: return .markRead
                             case .star: return .star
                             case .archive: return .moveToFolder(folderRole: .archive, folderName: "Archive")
@@ -1254,14 +1366,22 @@ struct RulesWorkspaceView: View {
                             case .markSpam: return .markSpam
                             }
                         }()
+                        let finalName = trimmedName.isEmpty ? "自定义规则" : trimmedName
+                        let targetEdit = editingRule
                         Task {
-                            await rulesVM.createRule(
-                                name: newRuleName.isEmpty ? "自定义规则" : newRuleName,
-                                condition: condition,
-                                actions: [action]
-                            )
-                            newRuleName = ""
-                            newMatchValue = ""
+                            if var existing = targetEdit {
+                                existing.name = finalName
+                                existing.condition = condition
+                                existing.actions = [action]
+                                await rulesVM.updateRule(existing)
+                            } else {
+                                await rulesVM.createRule(
+                                    name: finalName,
+                                    condition: condition,
+                                    actions: [action]
+                                )
+                            }
+                            resetRuleForm()
                             showCreateSheet = false
                         }
                     }
@@ -1269,7 +1389,52 @@ struct RulesWorkspaceView: View {
                 }
             }
             .padding(20)
-            .frame(width: 440)
+            .frame(width: 460)
+        }
+    }
+
+    private func resetRuleForm() {
+        editingRule = nil
+        newRuleName = ""
+        newMatchValue = ""
+        newRuleField = .subject
+        newRuleOp = .contains
+        newActionKind = .addLabel
+        newLabelName = "重点"
+        formError = nil
+    }
+
+    private func populateRuleForm(from rule: RuleDefinition) {
+        editingRule = rule
+        newRuleName = rule.name
+        formError = nil
+        if let first = rule.condition.predicates.first {
+            newRuleField = first.field
+            newRuleOp = first.operatorKind
+            newMatchValue = first.value
+        } else {
+            newRuleField = .subject
+            newRuleOp = .contains
+            newMatchValue = ""
+        }
+        if let firstAction = rule.actions.first {
+            switch firstAction {
+            case let .addLabel(label):
+                newActionKind = .addLabel
+                newLabelName = label
+            case .markRead:
+                newActionKind = .markRead
+            case .star:
+                newActionKind = .star
+            case .moveToFolder:
+                newActionKind = .archive
+            case .skipNotification:
+                newActionKind = .skipNotification
+            case .markSpam:
+                newActionKind = .markSpam
+            case .setCategory:
+                newActionKind = .addLabel
+            }
         }
     }
 }
@@ -1277,8 +1442,10 @@ struct RulesWorkspaceView: View {
 private struct RuleCardView: View {
     let rule: RuleDefinition
     let onToggle: () -> Void
+    let onEdit: () -> Void
     let onDelete: () -> Void
-    let onBackfill: () -> Void
+    let onDryRun: () -> Void
+    let onApplyNow: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1304,12 +1471,14 @@ private struct RuleCardView: View {
             HStack {
                 Text("IF \(conditionSummary)")
                     .font(.caption2)
+                    .lineLimit(1)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
 
                 Text("→ \(actionSummary)")
                     .font(.caption2.weight(.medium))
+                    .lineLimit(1)
                     .foregroundStyle(Color.accentColor)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
@@ -1317,7 +1486,13 @@ private struct RuleCardView: View {
 
                 Spacer()
 
-                Button("预演", action: onBackfill)
+                Button("预演", action: onDryRun)
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                Button("补跑", action: onApplyNow)
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                Button("编辑", action: onEdit)
                     .buttonStyle(.borderless)
                     .font(.caption)
                 Button("删除", role: .destructive, action: onDelete)
@@ -1331,10 +1506,30 @@ private struct RuleCardView: View {
     }
 
     private var conditionSummary: String {
-        if let first = rule.condition.predicates.first {
-            return first.value.isEmpty ? "条件匹配" : first.value
+        let preds = rule.condition.predicates
+        if !preds.isEmpty {
+            let joiner = rule.condition.op == .and ? " 且 " : " 或 "
+            return preds.map { pred in
+                if pred.operatorKind == .isTrue { return "\(fieldLabel(pred.field))为真" }
+                if pred.operatorKind == .isFalse { return "\(fieldLabel(pred.field))为假" }
+                return pred.value.isEmpty ? fieldLabel(pred.field) : "\(fieldLabel(pred.field)):\(pred.value)"
+            }.joined(separator: joiner)
         }
         return "\(rule.condition.op.rawValue.uppercased()) 组合条件"
+    }
+
+    private func fieldLabel(_ field: RuleField) -> String {
+        switch field {
+        case .subject: return "主题"
+        case .fromAddress: return "发件人"
+        case .fromDomain: return "域名"
+        case .toAddress: return "收件人"
+        case .bodyText: return "正文"
+        case .hasAttachment: return "附件"
+        case .category: return "分类"
+        case let .header(name): return name
+        case .accountId: return "账号"
+        }
     }
 
     private var actionSummary: String {

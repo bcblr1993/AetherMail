@@ -60,6 +60,13 @@ pub trait MailStorage: Send + Sync {
     fn list_messages(&self, query: &ListMessagesQuery) -> CoreResult<MessagePage>;
     fn get_message(&self, message_id: &str) -> CoreResult<MessageDetail>;
     fn mutate_messages(&self, message_ids: &[String], mutation: &MessageMutation) -> CoreResult<u64>;
+    fn set_message_category(
+        &self,
+        _message_ids: &[String],
+        _category: crate::mail::MessageCategory,
+    ) -> CoreResult<u64> {
+        Ok(0)
+    }
 
     fn store_blob(&self, bytes: &[u8]) -> CoreResult<String>;
     fn load_blob(&self, blake3_hash: &str) -> CoreResult<Vec<u8>>;

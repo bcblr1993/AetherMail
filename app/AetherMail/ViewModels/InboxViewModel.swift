@@ -28,13 +28,19 @@ public final class InboxViewModel {
     private let coreClient: any CoreClientProtocol
     private var detailLoadTask: Task<Void, Never>?
     private var reloadDebounceTask: Task<Void, Never>?
+    private var cursorsByView: [SidebarView: PageCursor] = [:]
+    private var serverViewCounts: [SidebarView: Int] = [:]
+    private var serverUnreadCount: Int?
 
     public init(coreClient: any CoreClientProtocol) {
         self.coreClient = coreClient
     }
 
     public var unreadTotalCount: Int {
-        messages.filter { !$0.isRead && !isExcludedFromUnified($0) }.count
+        if let serverUnreadCount, nextCursor != nil || messages.count >= 200 {
+            return serverUnreadCount
+        }
+        return messages.filter { !$0.isRead && !isExcludedFromUnified($0) }.count
     }
 
     private func folderRole(for message: MessageSummary) -> FolderRole? {
@@ -76,7 +82,8 @@ public final class InboxViewModel {
             case .logistics:
                 if msg.category != .logistics || isExcludedFromUnified(msg) { return false }
             case let .account(accountId):
-                if msg.accountId != accountId || folderRole(for: msg) == .trash { return false }
+                let role = folderRole(for: msg)
+                if msg.accountId != accountId || role == .trash || role == .spam || role == .drafts { return false }
             }
 
             switch quickFilter {
@@ -95,17 +102,57 @@ public final class InboxViewModel {
         }
     }
 
-    public var unifiedCount: Int { messages.filter { !isExcludedFromUnified($0) }.count }
-    public var starredCount: Int { messages.filter { $0.isStarred && folderRole(for: $0) != .trash }.count }
-    public var sentCount: Int { messages.filter { folderRole(for: $0) == .sent }.count }
-    public var archiveCount: Int { messages.filter { folderRole(for: $0) == .archive }.count }
-    public var trashCount: Int { messages.filter { folderRole(for: $0) == .trash }.count }
-    public var otpCount: Int { messages.filter { $0.category == .otp && !isExcludedFromUnified($0) }.count }
-    public var inTransitLogisticsCount: Int { messages.filter { $0.category == .logistics && !isExcludedFromUnified($0) }.count }
+    public var unifiedCount: Int {
+        if let count = serverViewCounts[.unified], nextCursor != nil || messages.count >= 200 {
+            return count
+        }
+        return messages.filter { !isExcludedFromUnified($0) }.count
+    }
+    public var starredCount: Int {
+        if let count = serverViewCounts[.starred], nextCursor != nil || messages.count >= 200 {
+            return count
+        }
+        return messages.filter { $0.isStarred && folderRole(for: $0) != .trash }.count
+    }
+    public var sentCount: Int {
+        if let count = serverViewCounts[.sent], nextCursor != nil || messages.count >= 200 {
+            return count
+        }
+        return messages.filter { folderRole(for: $0) == .sent }.count
+    }
+    public var archiveCount: Int {
+        if let count = serverViewCounts[.archive], nextCursor != nil || messages.count >= 200 {
+            return count
+        }
+        return messages.filter { folderRole(for: $0) == .archive }.count
+    }
+    public var trashCount: Int {
+        if let count = serverViewCounts[.trash], nextCursor != nil || messages.count >= 200 {
+            return count
+        }
+        return messages.filter { folderRole(for: $0) == .trash }.count
+    }
+    public var otpCount: Int {
+        if let count = serverViewCounts[.otp], nextCursor != nil || messages.count >= 200 {
+            return count
+        }
+        return messages.filter { $0.category == .otp && !isExcludedFromUnified($0) }.count
+    }
+    public var inTransitLogisticsCount: Int {
+        if let count = serverViewCounts[.logistics], nextCursor != nil || messages.count >= 200 {
+            return count
+        }
+        return messages.filter { $0.category == .logistics && !isExcludedFromUnified($0) }.count
+    }
 
     public var totalBillsFormatted: String {
+        let excludedIds = Set(messages.filter {
+            let role = folderRole(for: $0)
+            return role == .trash || role == .spam
+        }.map(\.id))
         var totalsByCurrency: [String: Int64] = [:]
         for ext in extractionsByMessageId.values {
+            if excludedIds.contains(ext.messageId) { continue }
             if case let .bill(bill) = ext.data {
                 let currency = bill.currency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
                 let key = currency.isEmpty ? "CNY" : currency
@@ -145,6 +192,74 @@ public final class InboxViewModel {
         return symbol + (formatter.string(from: NSNumber(value: amount)) ?? String(format: "%.2f", amount))
     }
 
+    private func queryForView(_ view: SidebarView, cursor: PageCursor? = nil, limit: UInt32 = 200) -> ListMessagesQuery {
+        switch view {
+        case .unified, .rules:
+            return ListMessagesQuery(cursor: cursor, limit: limit)
+        case .starred:
+            return ListMessagesQuery(starredOnly: true, cursor: cursor, limit: limit)
+        case .sent:
+            return ListMessagesQuery(folderRole: .sent, cursor: cursor, limit: limit)
+        case .archive:
+            return ListMessagesQuery(folderRole: .archive, cursor: cursor, limit: limit)
+        case .trash:
+            return ListMessagesQuery(folderRole: .trash, cursor: cursor, limit: limit)
+        case .otp:
+            return ListMessagesQuery(category: .otp, cursor: cursor, limit: limit)
+        case .bill:
+            return ListMessagesQuery(category: .bill, cursor: cursor, limit: limit)
+        case .logistics:
+            return ListMessagesQuery(category: .logistics, cursor: cursor, limit: limit)
+        case let .account(accountId):
+            return ListMessagesQuery(accountId: accountId, cursor: cursor, limit: limit)
+        }
+    }
+
+    private func mergeMessages(_ incoming: [MessageSummary], replaceAll: Bool = false) {
+        if replaceAll {
+            messages = incoming.sorted { $0.receivedAt > $1.receivedAt }
+            return
+        }
+        var byId: [String: MessageSummary] = [:]
+        byId.reserveCapacity(messages.count + incoming.count)
+        for msg in messages {
+            byId[msg.id] = msg
+        }
+        for msg in incoming {
+            byId[msg.id] = msg
+        }
+        messages = byId.values.sorted { $0.receivedAt > $1.receivedAt }
+    }
+
+    private func refreshAuxiliaryViewCounts() async {
+        // Only query SQLite view counts when total messages exceed the initial 200-item page.
+        guard nextCursor != nil || messages.count >= 200 else {
+            serverViewCounts = [:]
+            serverUnreadCount = nil
+            return
+        }
+        let rolesToCheck: [(SidebarView, ListMessagesQuery)] = [
+            (.unified, ListMessagesQuery(folderRole: .inbox, limit: 1)),
+            (.starred, ListMessagesQuery(starredOnly: true, limit: 1)),
+            (.sent, ListMessagesQuery(folderRole: .sent, limit: 1)),
+            (.archive, ListMessagesQuery(folderRole: .archive, limit: 1)),
+            (.trash, ListMessagesQuery(folderRole: .trash, limit: 1)),
+            (.otp, ListMessagesQuery(category: .otp, limit: 1)),
+            (.logistics, ListMessagesQuery(category: .logistics, limit: 1))
+        ]
+        var nextCounts: [SidebarView: Int] = [:]
+        for (view, query) in rolesToCheck {
+            if let page = try? await coreClient.listMessages(query), let est = page.totalEstimate {
+                nextCounts[view] = Int(est)
+            }
+        }
+        serverViewCounts = nextCounts
+        if let unreadPage = try? await coreClient.listMessages(ListMessagesQuery(folderRole: .inbox, unreadOnly: true, limit: 1)),
+           let est = unreadPage.totalEstimate {
+            serverUnreadCount = Int(est)
+        }
+    }
+
     public func loadInitial(preservingError: Bool = false) async {
         isLoading = true
         defer { isLoading = false }
@@ -153,14 +268,16 @@ public final class InboxViewModel {
         }
 
         do {
+            let fetchLimit = UInt32(max(200, messages.count))
             async let accountsTask = coreClient.listAccounts()
-            async let messagesTask = coreClient.listMessages(ListMessagesQuery(limit: 200))
-            async let extractionsTask = coreClient.listExtractions(accountId: nil, kind: nil, limit: 200, offset: 0)
+            async let messagesTask = coreClient.listMessages(queryForView(selectedView, limit: fetchLimit))
+            async let extractionsTask = coreClient.listExtractions(accountId: nil, kind: nil, limit: 1000, offset: 0)
 
             let (loadedAccounts, page, loadedExtractions) = try await (accountsTask, messagesTask, extractionsTask)
             self.accounts = loadedAccounts
             await refreshFolders(for: loadedAccounts)
-            self.messages = page.items.sorted { $0.receivedAt > $1.receivedAt }
+            mergeMessages(page.items, replaceAll: selectedView == .unified || selectedView == .rules)
+            cursorsByView[selectedView] = page.nextCursor
             self.nextCursor = page.nextCursor
 
             var map: [String: ExtractionResult] = [:]
@@ -169,6 +286,7 @@ public final class InboxViewModel {
             }
             self.extractionsByMessageId = map
             self.storageStats = try? await coreClient.getStorageStats()
+            await refreshAuxiliaryViewCounts()
 
             if let currentId = selectedMessageId,
                filteredMessages.contains(where: { $0.id == currentId }) {
@@ -181,31 +299,36 @@ public final class InboxViewModel {
                 selectedMessageDetail = nil
             }
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = FriendlyErrorTranslator.translate(error).summary
         }
     }
 
     public func loadMoreMessages() async {
-        guard let cursor = nextCursor, !isLoadingMore else { return }
+        let cursor = cursorsByView[selectedView] ?? nextCursor
+        guard let cursor, !isLoadingMore else { return }
         isLoadingMore = true
         defer { isLoadingMore = false }
 
         do {
-            let page = try await coreClient.listMessages(ListMessagesQuery(cursor: cursor, limit: 200))
+            let page = try await coreClient.listMessages(queryForView(selectedView, cursor: cursor, limit: 200))
+            cursorsByView[selectedView] = page.nextCursor
             self.nextCursor = page.nextCursor
-            let existingIds = Set(messages.map(\.id))
-            let additions = page.items.filter { !existingIds.contains($0.id) }
-            if !additions.isEmpty {
-                messages = (messages + additions).sorted { $0.receivedAt > $1.receivedAt }
-            }
+            mergeMessages(page.items)
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = FriendlyErrorTranslator.translate(error).summary
         }
     }
 
     public func selectView(_ view: SidebarView) async {
         selectedView = view
         guard view != .rules else { return }
+        if nextCursor != nil || messages.count >= 200 || view != .unified {
+            if let page = try? await coreClient.listMessages(queryForView(view, limit: 200)) {
+                mergeMessages(page.items)
+                cursorsByView[view] = page.nextCursor
+                nextCursor = page.nextCursor
+            }
+        }
         if let currentId = selectedMessageId,
            filteredMessages.contains(where: { $0.id == currentId }) {
             await loadDetail(for: currentId)
@@ -234,11 +357,65 @@ public final class InboxViewModel {
 
     public func selectMessage(id: String) async {
         selectedMessageId = id
+        var shouldMarkRead = false
         if let idx = messages.firstIndex(where: { $0.id == id }), !messages[idx].isRead {
             messages[idx].isRead = true
-            try? await coreClient.mutateMessages(messageIds: [id], mutation: .markRead(true))
+            shouldMarkRead = true
+            if let count = serverUnreadCount, count > 0, !isExcludedFromUnified(messages[idx]) {
+                serverUnreadCount = count - 1
+            }
         }
-        await loadDetail(for: id)
+        if shouldMarkRead {
+            async let markTask: Void = {
+                try? await coreClient.mutateMessages(messageIds: [id], mutation: .markRead(true))
+            }()
+            async let detailTask: Void = loadDetail(for: id)
+            _ = await (markTask, detailTask)
+        } else {
+            await loadDetail(for: id)
+        }
+    }
+
+    public func jumpToMessage(id: String) async {
+        if selectedView == .rules {
+            selectedView = .unified
+        }
+        do {
+            let detail = try await coreClient.getMessage(messageId: id)
+            var summary = detail.summary
+            if !summary.isRead {
+                summary.isRead = true
+                try? await coreClient.mutateMessages(messageIds: [id], mutation: .markRead(true))
+            }
+            mergeMessages([summary])
+            if let role = folderRole(for: summary) {
+                switch role {
+                case .sent: selectedView = .sent
+                case .archive: selectedView = .archive
+                case .trash: selectedView = .trash
+                default:
+                    if case let .account(accId) = selectedView, accId != summary.accountId {
+                        selectedView = .unified
+                    } else if selectedView != .unified && !filteredMessages.contains(where: { $0.id == id }) {
+                        selectedView = .unified
+                    }
+                }
+            } else if !filteredMessages.contains(where: { $0.id == id }) {
+                selectedView = .unified
+            }
+            if !filteredMessages.contains(where: { $0.id == id }) {
+                quickFilter = .all
+            }
+            selectedMessageId = id
+            var merged = detail
+            merged.summary = summary
+            if merged.extraction == nil, let ext = extractionsByMessageId[id] {
+                merged.extraction = ext
+            }
+            selectedMessageDetail = merged
+        } catch {
+            errorMessage = FriendlyErrorTranslator.translate(error).summary
+        }
     }
 
     public func moveSelectionNext() {
@@ -281,71 +458,104 @@ public final class InboxViewModel {
 
     public func archiveSelected() async {
         guard let id = selectedMessageId else { return }
+        await archiveMessage(id: id)
+    }
+
+    public func archiveMessage(id: String) async {
+        let snapshotMessages = messages
+        let snapshotSelectedId = selectedMessageId
         let removedSubject = messages.first(where: { $0.id == id })?.subject ?? ""
         let listBefore = filteredMessages
         let removedIdx = listBefore.firstIndex(where: { $0.id == id })
+        var targetArchiveFolderId: String?
 
         if let idx = messages.firstIndex(where: { $0.id == id }) {
             let accId = messages[idx].accountId
             if let archiveFolder = foldersByAccountId[accId]?.first(where: { $0.role == .archive }) {
                 messages[idx].folderId = archiveFolder.id
+                targetArchiveFolderId = archiveFolder.id
             } else {
                 messages.remove(at: idx)
             }
         }
-        advanceSelectionAfterRemoval(removedIdx: removedIdx)
+        if selectedMessageId == id {
+            advanceSelectionAfterRemoval(removedIdx: removedIdx)
+        }
 
         do {
-            try await coreClient.archiveMessages(messageIds: [id], archiveFolderId: nil)
+            try await coreClient.archiveMessages(messageIds: [id], archiveFolderId: targetArchiveFolderId)
             await refreshFolders(for: accounts)
+            await refreshAuxiliaryViewCounts()
             toastMessage = "已归档「\(String(removedSubject.prefix(18)))」"
         } catch {
-            errorMessage = error.localizedDescription
+            messages = snapshotMessages
+            selectedMessageId = snapshotSelectedId
+            errorMessage = FriendlyErrorTranslator.translate(error).summary
         }
         await reloadCurrentDetailAfterListChange()
     }
 
     public func moveSelectedToTrash() async {
         guard let id = selectedMessageId else { return }
+        await moveMessageToTrash(id: id)
+    }
+
+    public func moveMessageToTrash(id: String) async {
+        let snapshotMessages = messages
+        let snapshotSelectedId = selectedMessageId
         let removedSubject = messages.first(where: { $0.id == id })?.subject ?? ""
         let listBefore = filteredMessages
         let removedIdx = listBefore.firstIndex(where: { $0.id == id })
         let inTrashAlready = messages.first(where: { $0.id == id }).flatMap { folderRole(for: $0) } == .trash
+        var targetTrashFolderId: String = "trash"
 
         if let idx = messages.firstIndex(where: { $0.id == id }) {
             let accId = messages[idx].accountId
             if !inTrashAlready, let trashFolder = foldersByAccountId[accId]?.first(where: { $0.role == .trash }) {
                 messages[idx].folderId = trashFolder.id
+                targetTrashFolderId = trashFolder.id
             } else {
                 messages.remove(at: idx)
             }
         }
-        advanceSelectionAfterRemoval(removedIdx: removedIdx)
+        if selectedMessageId == id {
+            advanceSelectionAfterRemoval(removedIdx: removedIdx)
+        }
 
         do {
             if inTrashAlready {
                 try await coreClient.mutateMessages(messageIds: [id], mutation: .delete(permanent: true))
                 toastMessage = "已彻底删除「\(String(removedSubject.prefix(18)))」"
             } else {
-                try await coreClient.mutateMessages(messageIds: [id], mutation: .moveToFolder(folderId: "trash"))
+                try await coreClient.mutateMessages(messageIds: [id], mutation: .moveToFolder(folderId: targetTrashFolderId))
                 toastMessage = "已移入废纸篓「\(String(removedSubject.prefix(18)))」"
             }
             await refreshFolders(for: accounts)
+            await refreshAuxiliaryViewCounts()
         } catch {
-            errorMessage = error.localizedDescription
+            messages = snapshotMessages
+            selectedMessageId = snapshotSelectedId
+            errorMessage = FriendlyErrorTranslator.translate(error).summary
         }
         await reloadCurrentDetailAfterListChange()
     }
 
     public func toggleReadSelected() async {
-        guard let id = selectedMessageId,
-              let idx = messages.firstIndex(where: { $0.id == id }) else {
+        guard let id = selectedMessageId else { return }
+        await toggleRead(messageId: id)
+    }
+
+    public func toggleRead(messageId id: String) async {
+        guard let idx = messages.firstIndex(where: { $0.id == id }) else {
             return
         }
         let newState = !messages[idx].isRead
         messages[idx].isRead = newState
         if selectedMessageDetail?.summary.id == id {
             selectedMessageDetail?.summary.isRead = newState
+        }
+        if let count = serverUnreadCount, !isExcludedFromUnified(messages[idx]) {
+            serverUnreadCount = max(0, count + (newState ? -1 : 1))
         }
         do {
             try await coreClient.mutateMessages(messageIds: [id], mutation: .markRead(newState))
@@ -354,13 +564,20 @@ public final class InboxViewModel {
             if let revertIdx = messages.firstIndex(where: { $0.id == id }) {
                 messages[revertIdx].isRead = !newState
             }
-            errorMessage = error.localizedDescription
+            if selectedMessageDetail?.summary.id == id {
+                selectedMessageDetail?.summary.isRead = !newState
+            }
+            errorMessage = FriendlyErrorTranslator.translate(error).summary
         }
     }
 
     public func toggleStarSelected() async {
-        guard let id = selectedMessageId,
-              let idx = messages.firstIndex(where: { $0.id == id }) else {
+        guard let id = selectedMessageId else { return }
+        await toggleStar(messageId: id)
+    }
+
+    public func toggleStar(messageId id: String) async {
+        guard let idx = messages.firstIndex(where: { $0.id == id }) else {
             return
         }
         let newState = !messages[idx].isStarred
@@ -371,12 +588,16 @@ public final class InboxViewModel {
 
         do {
             try await coreClient.toggleStar(messageId: id, starred: newState)
+            await refreshAuxiliaryViewCounts()
             toastMessage = newState ? "已加入星标重要" : "已取消星标"
         } catch {
             if let revertIdx = messages.firstIndex(where: { $0.id == id }) {
                 messages[revertIdx].isStarred = !newState
             }
-            errorMessage = error.localizedDescription
+            if selectedMessageDetail?.summary.id == id {
+                selectedMessageDetail?.summary.isStarred = !newState
+            }
+            errorMessage = FriendlyErrorTranslator.translate(error).summary
         }
     }
 
@@ -399,17 +620,25 @@ public final class InboxViewModel {
         }
     }
 
-    public func deleteAccount(id: String, keychainStore: any KeychainStoreProtocol) async {
+    public func deleteAccount(
+        id: String,
+        keychainStore: any KeychainStoreProtocol,
+        avatarService: AccountAvatarService? = nil
+    ) async {
         do {
+            try? await coreClient.stopIdleWatch(accountId: id)
             try await coreClient.deleteAccount(accountId: id)
             try? keychainStore.deleteCredential(accountId: id)
+            avatarService?.removeAvatarCache(forAccountId: id)
+            foldersByAccountId.removeValue(forKey: id)
+            messages.removeAll { $0.accountId == id }
             if case let .account(selectedId) = selectedView, selectedId == id {
                 selectedView = .unified
             }
             await loadInitial()
             toastMessage = "已移除邮箱账号及其本地缓存"
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = FriendlyErrorTranslator.translate(error).summary
         }
     }
 
@@ -442,7 +671,7 @@ public final class InboxViewModel {
                 try await coreClient.syncAccount(accountId: acc.id, credentials: creds, fullSync: fullSync)
                 syncedCount += 1
             } catch {
-                lastError = "\(acc.email) 同步失败：\(error.localizedDescription)"
+                lastError = "\(acc.email) 同步失败：\(FriendlyErrorTranslator.translate(error, provider: acc.provider).summary)"
             }
         }
         await loadInitial(preservingError: lastError != nil)
@@ -460,17 +689,24 @@ public final class InboxViewModel {
         switch event {
         case .messagesChanged:
             do {
-                let page = try await coreClient.listMessages(ListMessagesQuery(limit: 200))
+                let fetchLimit = UInt32(max(200, messages.count))
+                let page = try await coreClient.listMessages(queryForView(selectedView, limit: fetchLimit))
                 await refreshFolders(for: accounts)
-                self.messages = page.items.sorted { $0.receivedAt > $1.receivedAt }
-                self.nextCursor = page.nextCursor
-                let loadedExtractions = try await coreClient.listExtractions(accountId: nil, kind: nil, limit: 200, offset: 0)
-                for ext in loadedExtractions {
-                    self.extractionsByMessageId[ext.messageId] = ext
+                mergeMessages(page.items, replaceAll: selectedView == .unified || selectedView == .rules)
+                if messages.count <= Int(fetchLimit) {
+                    cursorsByView[selectedView] = page.nextCursor
+                    self.nextCursor = page.nextCursor
                 }
+                let loadedExtractions = try await coreClient.listExtractions(accountId: nil, kind: nil, limit: 1000, offset: 0)
+                var nextExts: [String: ExtractionResult] = [:]
+                for ext in loadedExtractions {
+                    nextExts[ext.messageId] = ext
+                }
+                self.extractionsByMessageId = nextExts
                 self.storageStats = try? await coreClient.getStorageStats()
+                await refreshAuxiliaryViewCounts()
             } catch {
-                errorMessage = error.localizedDescription
+                errorMessage = FriendlyErrorTranslator.translate(error).summary
             }
 
         case let .extractionDetected(messageId, extraction):

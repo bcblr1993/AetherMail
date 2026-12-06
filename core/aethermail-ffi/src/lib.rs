@@ -111,8 +111,8 @@ pub unsafe extern "C" fn aether_destroy(handle: *mut AetherCoreHandle) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if !handle.is_null() {
             unsafe {
-                (*handle).runtime.shutdown();
-                drop(Box::from_raw(handle));
+                let boxed = Box::from_raw(handle);
+                boxed.runtime.shutdown_and_drop();
             }
         }
     }));
@@ -166,8 +166,12 @@ pub unsafe extern "C" fn aether_invoke(
         let req: RpcRequest = match serde_json::from_str(raw) {
             Ok(req) => req,
             Err(err) => {
+                let req_id = serde_json::from_str::<serde_json::Value>(raw)
+                    .ok()
+                    .and_then(|v| v.get("id").and_then(|i| i.as_str()).map(str::to_string))
+                    .unwrap_or_default();
                 let resp = RpcResponse::err(
-                    "",
+                    req_id,
                     RpcError {
                         code: ErrorCode::InvalidRequest,
                         message: format!("invalid RpcRequest JSON: {err}"),
