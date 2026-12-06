@@ -198,10 +198,10 @@ public final class AppUpdaterService {
         let info = Bundle.main.infoDictionary
         self.currentVersion = currentVersion
             ?? (info?["CFBundleShortVersionString"] as? String)
-            ?? "1.4.0"
+            ?? "1.4.1"
         self.currentBuild = currentBuild
-            ?? Int((info?["CFBundleVersion"] as? String) ?? "6")
-            ?? 6
+            ?? Int((info?["CFBundleVersion"] as? String) ?? "7")
+            ?? 7
         self.expectedTeamID = expectedTeamID
             ?? (info?["AetherMailExpectedTeamID"] as? String)
             ?? Self.defaultExpectedTeamID

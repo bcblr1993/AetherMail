@@ -881,11 +881,11 @@ struct RootContentView: View {
         controller.showAddAccountModal = false
 
         controller.updater.state = .available(AppcastManifest(
-            version: "1.4.1",
-            build: 7,
+            version: "1.4.2",
+            build: 8,
             releaseDate: "2026-12-07T12:00:00Z",
-            notesMarkdown: "- 优化 IMAP IDLE 多账号连接池内存占用\n- 增强离线写回队列重试吞吐",
-            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v1.4.1/AetherMail-1.4.1-arm64.zip",
+            notesMarkdown: "- 优化长邮件阅读流畅度\n- 增强 IMAP IDLE 多账号稳定性",
+            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v1.4.2/AetherMail-1.4.2-arm64.zip",
             sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             sizeBytes: 17_400_000,
             minMacos: "15.0"

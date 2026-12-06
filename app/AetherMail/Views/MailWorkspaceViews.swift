@@ -712,29 +712,34 @@ struct ReadingPaneView: View {
                 readingToolbar(detail: detail)
                 Divider()
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        headerBlock(detail: detail)
+                ScrollViewReader { scrollProxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            headerBlock(detail: detail)
+                                .id("reading-pane-top")
 
-                        if let extraction = detail.extraction ?? inboxVM.extractionsByMessageId[detail.summary.id] {
-                            SmartExtractionCardView(
-                                extraction: extraction,
-                                onToast: { inboxVM.toastMessage = $0 }
-                            )
+                            if let extraction = detail.extraction ?? inboxVM.extractionsByMessageId[detail.summary.id] {
+                                SmartExtractionCardView(
+                                    extraction: extraction,
+                                    onToast: { inboxVM.toastMessage = $0 }
+                                )
+                            }
+
+                            bodyContainer(detail: detail)
+
+                            let downloadableAttachments = detail.attachments.filter { !($0.isInline && $0.contentId != nil) }
+                            if !downloadableAttachments.isEmpty {
+                                attachmentsBlock(downloadableAttachments)
+                            }
                         }
-
-                        bodyContainer(detail: detail)
-
-                        let downloadableAttachments = detail.attachments.filter { !($0.isInline && $0.contentId != nil) }
-                        if !downloadableAttachments.isEmpty {
-                            attachmentsBlock(downloadableAttachments)
-                        }
+                        .padding(20)
                     }
-                    .padding(20)
-                }
-                .task(id: detail.summary.id) {
-                    webContentHeight = 320
-                    await loadInlineAttachments(for: detail)
+                    .task(id: detail.summary.id) {
+                        webContentHeight = 320
+                        inlineAttachments = []
+                        scrollProxy.scrollTo("reading-pane-top", anchor: .top)
+                        await loadInlineAttachments(for: detail)
+                    }
                 }
 
                 Divider()

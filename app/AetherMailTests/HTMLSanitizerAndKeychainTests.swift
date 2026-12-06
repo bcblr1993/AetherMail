@@ -1,3 +1,6 @@
+import AppKit
+import SwiftUI
+import WebKit
 import XCTest
 @testable import AetherMail
 
@@ -122,5 +125,53 @@ final class HTMLSanitizerAndKeychainTests: XCTestCase {
         )
         XCTAssertTrue(resolved.contains(#"src="data:image/png;base64,iVBORw0KGgo=""#))
         XCTAssertFalse(resolved.contains("cid:logo-header"))
+    }
+
+    @MainActor
+    func testScrollForwardingWebViewFindsEnclosingScrollViewAndMeasuresTallHTML() async throws {
+        // 1. Verify enclosingHostScrollView() discovers outer NSScrollView wrapper
+        let hostScroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 640, height: 480))
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 1000))
+        let config = WKWebViewConfiguration()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        config.websiteDataStore = .nonPersistent()
+
+        let webView = ScrollForwardingWKWebView(frame: NSRect(x: 0, y: 0, width: 640, height: 400), configuration: config)
+        container.addSubview(webView)
+        hostScroll.documentView = container
+        XCTAssertTrue(webView.enclosingHostScrollView() === hostScroll)
+
+        // 2. Verify tall email (> 6000px) renders with height beyond old 4800px cap when allowsContentJavaScript == false
+        var paragraphs = ""
+        for idx in 0..<260 {
+            paragraphs += "<p style=\"height: 30px; margin: 4px 0;\">Paragraph line \(idx)</p>\n"
+        }
+        let html = SafeHTMLWebView.wrapDocument(paragraphs, isDark: true, blockRemoteImages: false)
+
+        final class LoadSpy: NSObject, WKNavigationDelegate {
+            var onFinish: (() -> Void)?
+            func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+                onFinish?()
+            }
+        }
+
+        let spy = LoadSpy()
+        webView.navigationDelegate = spy
+        let loadExp = expectation(description: "WKWebView finishes loading tall HTML")
+        spy.onFinish = {
+            loadExp.fulfill()
+        }
+        webView.loadHTMLString(html, baseURL: nil)
+        await fulfillment(of: [loadExp], timeout: 10.0)
+
+        var measuredHeight: CGFloat = 0
+        let coord = SafeHTMLWebView.Coordinator(
+            sanitizer: HTMLSanitizer(),
+            contentHeight: Binding(get: { measuredHeight }, set: { measuredHeight = $0 })
+        )
+        coord.measureContentHeight(in: webView)
+        try await Task.sleep(nanoseconds: 250_000_000)
+
+        XCTAssertGreaterThan(measuredHeight, 6000, "Long HTML email must expand beyond 6000px instead of clipping at 4800px")
     }
 }

@@ -3,6 +3,44 @@ import QuickLookUI
 import SwiftUI
 import WebKit
 
+final class ScrollForwardingWKWebView: WKWebView {
+    var onWidthChanged: (() -> Void)?
+    private var lastMeasuredWidth: CGFloat = 0
+
+    func enclosingHostScrollView() -> NSScrollView? {
+        var current = superview
+        while let view = current {
+            if let sv = view as? NSScrollView {
+                return sv
+            }
+            current = view.superview
+        }
+        return nil
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        let dx = abs(event.scrollingDeltaX)
+        let dy = abs(event.scrollingDeltaY)
+        if dx > dy * 1.5 && dx > 0.5 {
+            super.scrollWheel(with: event)
+            return
+        }
+        if let hostScrollView = enclosingHostScrollView() {
+            hostScrollView.scrollWheel(with: event)
+        } else {
+            nextResponder?.scrollWheel(with: event)
+        }
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        if newSize.width > 40 && abs(newSize.width - lastMeasuredWidth) > 2 {
+            lastMeasuredWidth = newSize.width
+            onWidthChanged?()
+        }
+    }
+}
+
 struct SafeHTMLWebView: NSViewRepresentable {
     let html: String
     let blockRemoteImages: Bool
@@ -20,10 +58,17 @@ struct SafeHTMLWebView: NSViewRepresentable {
         config.defaultWebpagePreferences.allowsContentJavaScript = false
         config.websiteDataStore = .nonPersistent()
 
-        let webView = WKWebView(frame: .zero, configuration: config)
+        let webView = ScrollForwardingWKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.setValue(false, forKey: "drawsBackground")
+        let coord = context.coordinator
+        webView.onWidthChanged = { [weak webView, weak coord] in
+            guard let webView, let coord else { return }
+            Task { @MainActor in
+                coord.scheduleDebouncedMeasure(in: webView)
+            }
+        }
         return webView
     }
 
@@ -38,7 +83,7 @@ struct SafeHTMLWebView: NSViewRepresentable {
         }
     }
 
-    private static func wrapDocument(_ bodyHTML: String, isDark: Bool, blockRemoteImages: Bool) -> String {
+    static func wrapDocument(_ bodyHTML: String, isDark: Bool, blockRemoteImages: Bool) -> String {
         let textColor = isDark ? "#E5E7EB" : "#111827"
         let mutedColor = isDark ? "#9CA3AF" : "#6B7280"
         let borderColor = isDark ? "rgba(255,255,255,0.12)" : "rgba(0,0,0,0.1)"
@@ -54,13 +99,20 @@ struct SafeHTMLWebView: NSViewRepresentable {
             :root { color-scheme: \(isDark ? "dark" : "light"); }
             html, body {
               margin: 0;
-              padding: 4px 2px;
+              padding: 0;
+              overflow-y: hidden;
+              overflow-x: auto;
               font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
               font-size: 13.5px;
               line-height: 1.65;
               color: \(textColor);
               background: transparent;
               word-break: break-word;
+            }
+            #__aether_root {
+              padding: 4px 2px 16px 2px;
+              box-sizing: border-box;
+              width: 100%;
             }
             a { color: \(linkColor); }
             blockquote {
@@ -77,7 +129,7 @@ struct SafeHTMLWebView: NSViewRepresentable {
             img { max-width: 100%; height: auto; border-radius: 8px; }
           </style>
         </head>
-        <body>\(bodyHTML)</body>
+        <body><div id="__aether_root">\(bodyHTML)</div></body>
         </html>
         """
     }
@@ -86,6 +138,8 @@ struct SafeHTMLWebView: NSViewRepresentable {
         let sanitizer: HTMLSanitizer
         @Binding var contentHeight: CGFloat
         var lastLoadedHTML: String = ""
+        private var pendingMeasureTask: Task<Void, Never>?
+        private var resizeMeasureTask: Task<Void, Never>?
 
         init(sanitizer: HTMLSanitizer, contentHeight: Binding<CGFloat>) {
             self.sanitizer = sanitizer
@@ -104,18 +158,55 @@ struct SafeHTMLWebView: NSViewRepresentable {
             return nil
         }
 
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            webView.evaluateJavaScript("Math.max(document.body.scrollHeight, document.documentElement.scrollHeight)") { result, _ in
-                if let h = result as? CGFloat, h > 40 {
-                    Task { @MainActor in
-                        self.contentHeight = max(240, min(h + 24, 4800))
-                    }
+        @MainActor
+        func measureContentHeight(in webView: WKWebView) {
+            let js = """
+            (() => {
+              const root = document.getElementById('__aether_root');
+              if (!root) return Math.max(document.body ? document.body.scrollHeight : 0, 120);
+              const rectH = root.getBoundingClientRect().height || 0;
+              return Math.max(root.scrollHeight || 0, root.offsetHeight || 0, rectH);
+            })()
+            """
+            webView.evaluateJavaScript(js) { result, _ in
+                let raw: CGFloat?
+                if let h = result as? CGFloat {
+                    raw = h
                 } else if let n = result as? NSNumber {
-                    let h = CGFloat(truncating: n)
-                    if h > 40 {
-                        Task { @MainActor in
-                            self.contentHeight = max(240, min(h + 24, 4800))
-                        }
+                    raw = CGFloat(truncating: n)
+                } else {
+                    raw = nil
+                }
+                guard let h = raw, h > 20 else { return }
+                let clamped = max(120, min(ceil(h) + 24, 40_000))
+                Task { @MainActor in
+                    if abs(clamped - self.contentHeight) > 1 {
+                        self.contentHeight = clamped
+                    }
+                }
+            }
+        }
+
+        @MainActor
+        func scheduleDebouncedMeasure(in webView: WKWebView) {
+            resizeMeasureTask?.cancel()
+            resizeMeasureTask = Task { @MainActor [weak self, weak webView] in
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                guard let self, let webView, !Task.isCancelled else { return }
+                self.measureContentHeight(in: webView)
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            Task { @MainActor [weak self, weak webView] in
+                guard let self, let webView else { return }
+                self.pendingMeasureTask?.cancel()
+                self.measureContentHeight(in: webView)
+                self.pendingMeasureTask = Task { @MainActor [weak self, weak webView] in
+                    for delayMs in [200_000_000 as UInt64, 400_000_000, 900_000_000] {
+                        try? await Task.sleep(nanoseconds: delayMs)
+                        guard let self, let webView, !Task.isCancelled else { return }
+                        self.measureContentHeight(in: webView)
                     }
                 }
             }
