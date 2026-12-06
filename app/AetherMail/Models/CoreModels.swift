@@ -774,6 +774,46 @@ public struct StorageStats: Codable, Equatable, Sendable {
     }
 }
 
+public struct FlushMutationsResult: Codable, Equatable, Sendable {
+    public let flushed: UInt32
+    public let remaining: UInt32
+
+    public init(flushed: UInt32, remaining: UInt32) {
+        self.flushed = flushed
+        self.remaining = remaining
+    }
+}
+
+public struct BackfillHistoryResult: Codable, Equatable, Sendable {
+    public let fetchedCount: UInt32
+    public let oldestUid: UInt32?
+    public let nextPageToken: String?
+    public let hasMore: Bool
+    public let totalRemoteHint: UInt32?
+
+    enum CodingKeys: String, CodingKey {
+        case fetchedCount = "fetched_count"
+        case oldestUid = "oldest_uid"
+        case nextPageToken = "next_page_token"
+        case hasMore = "has_more"
+        case totalRemoteHint = "total_remote_hint"
+    }
+
+    public init(
+        fetchedCount: UInt32,
+        oldestUid: UInt32? = nil,
+        nextPageToken: String? = nil,
+        hasMore: Bool = false,
+        totalRemoteHint: UInt32? = nil
+    ) {
+        self.fetchedCount = fetchedCount
+        self.oldestUid = oldestUid
+        self.nextPageToken = nextPageToken
+        self.hasMore = hasMore
+        self.totalRemoteHint = totalRemoteHint
+    }
+}
+
 // MARK: - Extractions
 
 public enum ExtractionKind: String, Codable, Equatable, Hashable, Sendable {
@@ -1441,6 +1481,7 @@ public enum CoreEvent: Codable, Equatable, Sendable {
     case ruleBackfillProgress(ruleId: String, scanned: UInt64, matched: UInt64, done: Bool)
     case sendCompleted(accountId: String, remoteId: String?, localRef: String)
     case sendFailed(accountId: String, localRef: String, error: String)
+    case oauthTokensRefreshed(accountId: String, accessToken: String, refreshToken: String?, expiresAt: Date?, scope: String?)
     case coreLog(level: String, target: String, message: String)
 
     private enum CodingKeys: String, CodingKey {
@@ -1464,6 +1505,10 @@ public enum CoreEvent: Codable, Equatable, Sendable {
         case scanned, matched, done
         case remoteId = "remote_id"
         case localRef = "local_ref"
+        case accessToken = "access_token"
+        case refreshToken = "refresh_token"
+        case expiresAt = "expires_at"
+        case scope
         case level, target, message
     }
 
@@ -1526,6 +1571,14 @@ public enum CoreEvent: Codable, Equatable, Sendable {
             try p.encode(accountId, forKey: .accountId)
             try p.encode(localRef, forKey: .localRef)
             try p.encode(error, forKey: .error)
+        case let .oauthTokensRefreshed(accountId, accessToken, refreshToken, expiresAt, scope):
+            try container.encode("oauth_tokens_refreshed", forKey: .type)
+            var p = container.nestedContainer(keyedBy: PayloadKeys.self, forKey: .payload)
+            try p.encode(accountId, forKey: .accountId)
+            try p.encode(accessToken, forKey: .accessToken)
+            try p.encodeIfPresent(refreshToken, forKey: .refreshToken)
+            try p.encodeIfPresent(expiresAt, forKey: .expiresAt)
+            try p.encodeIfPresent(scope, forKey: .scope)
         case let .coreLog(level, target, message):
             try container.encode("core_log", forKey: .type)
             var p = container.nestedContainer(keyedBy: PayloadKeys.self, forKey: .payload)
@@ -1595,6 +1648,14 @@ public enum CoreEvent: Codable, Equatable, Sendable {
                 accountId: try p.decode(String.self, forKey: .accountId),
                 localRef: try p.decode(String.self, forKey: .localRef),
                 error: try p.decode(String.self, forKey: .error)
+            )
+        case "oauth_tokens_refreshed":
+            self = .oauthTokensRefreshed(
+                accountId: try p.decode(String.self, forKey: .accountId),
+                accessToken: try p.decode(String.self, forKey: .accessToken),
+                refreshToken: try p.decodeIfPresent(String.self, forKey: .refreshToken),
+                expiresAt: try p.decodeIfPresent(Date.self, forKey: .expiresAt),
+                scope: try p.decodeIfPresent(String.self, forKey: .scope)
             )
         case "core_log":
             self = .coreLog(

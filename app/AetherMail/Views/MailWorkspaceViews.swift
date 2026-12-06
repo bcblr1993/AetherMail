@@ -66,6 +66,8 @@ struct SidebarPaneView: View {
     let onSyncAccount: (AccountConfig) -> Void
     let onRenameAccount: (AccountConfig, String) -> Void
     let onDeleteAccount: (AccountConfig) -> Void
+    var onToggleBackfillPause: () -> Void = {}
+    var onTriggerBackfill: () -> Void = {}
 
     @State private var accountPendingRename: AccountConfig?
     @State private var renameDraft = ""
@@ -199,6 +201,42 @@ struct SidebarPaneView: View {
                     )
                 }
                 .buttonStyle(.plain)
+
+                if inboxVM.isBackfillingHistory || inboxVM.isBackfillPaused {
+                    HStack(spacing: 6) {
+                        if inboxVM.isBackfillingHistory {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Image(systemName: "pause.circle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(inboxVM.isBackfillPaused ? "历史回填已暂停 (\(inboxVM.backfillFetchedTotal))" : "正在回填历史邮件 (\(inboxVM.backfillFetchedTotal))")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer()
+                        Button(inboxVM.isBackfillPaused ? "继续" : "暂停", action: onToggleBackfillPause)
+                            .buttonStyle(.borderless)
+                            .font(.caption2.weight(.medium))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+                } else if !inboxVM.accounts.isEmpty {
+                    HStack {
+                        Text("历史同步")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("拉取更早邮件", action: onTriggerBackfill)
+                            .buttonStyle(.borderless)
+                            .font(.caption2)
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .padding(.horizontal, 10)
+                }
 
                 StorageHealthCardView(stats: inboxVM.storageStats)
             }

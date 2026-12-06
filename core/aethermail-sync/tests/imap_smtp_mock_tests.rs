@@ -21,6 +21,9 @@ struct ImapMockState {
     reject_auth: bool,
     throttle_once: bool,
     push_idle_exists: bool,
+    defer_idle_push_to_second: bool,
+    fail_uid_move: bool,
+    idle_count: u32,
     gb18030_raw_message: Vec<u8>,
 }
 
@@ -167,9 +170,28 @@ async fn start_imap_mock_server(state: Arc<Mutex<ImapMockState>>) -> u16 {
                         let _ = write_half
                             .write_all(format!(")\r\n{tag} OK UID FETCH completed\r\n").as_bytes())
                             .await;
+                    } else if upper.starts_with("UID MOVE") {
+                        let fail_move = state.lock().unwrap().fail_uid_move;
+                        if fail_move {
+                            let _ = write_half
+                                .write_all(format!("{tag} NO [CANNOT] MOVE not supported\r\n").as_bytes())
+                                .await;
+                        } else {
+                            let _ = write_half
+                                .write_all(format!("{tag} OK UID MOVE completed\r\n").as_bytes())
+                                .await;
+                        }
                     } else if upper.starts_with("IDLE") {
+                        let (idle_num, should_push) = {
+                            let mut st = state.lock().unwrap();
+                            st.idle_count += 1;
+                            let n = st.idle_count;
+                            let push = st.push_idle_exists && (!st.defer_idle_push_to_second || n >= 2);
+                            (n, push)
+                        };
+                        let _ = idle_num;
                         let _ = write_half.write_all(b"+ idling\r\n").await;
-                        if state.lock().unwrap().push_idle_exists {
+                        if should_push {
                             tokio::time::sleep(Duration::from_millis(40)).await;
                             let _ = write_half.write_all(b"* 4 EXISTS\r\n").await;
                         }
@@ -402,6 +424,7 @@ async fn sy03_imap_qq_gb18030_folder_mapping_163_id_and_two_phase_sync() {
                     initial_backoff_ms: 10,
                     max_backoff_ms: 50,
                 },
+                ..SyncOptions::default()
             },
             None,
         )
@@ -427,6 +450,7 @@ async fn sy03_imap_qq_gb18030_folder_mapping_163_id_and_two_phase_sync() {
                 hot_window_days: 30,
                 batch_limit: Some(50),
                 retry_policy: RetryPolicy::default(),
+                ..SyncOptions::default()
             },
             None,
         )
@@ -886,4 +910,104 @@ async fn sy07_http_connect_proxy_and_scutil_parser_and_local_tls_server() {
     let mut greeting = String::new();
     br.read_line(&mut greeting).await.unwrap();
     assert_eq!(greeting.trim(), "* OK Local Real TLS Ready");
+}
+
+#[tokio::test]
+async fn sy08_imap_backfill_before_uid_and_mutate_move_fallback() {
+    let raw_msg = b"From: tester@example.com\r\nSubject: Old mail\r\n\r\nOld body\r\n".to_vec();
+    let imap_state = Arc::new(Mutex::new(ImapMockState {
+        gb18030_raw_message: raw_msg,
+        fail_uid_move: true,
+        ..Default::default()
+    }));
+    let imap_port = start_imap_mock_server(Arc::clone(&imap_state)).await;
+
+    let coordinator = MailSyncCoordinator::new();
+    let account = imap_account(ProviderKind::QQ, imap_port, 0);
+    let creds = CredentialPayload::Password {
+        username: "user@qq.com".to_string(),
+        secret: "auth-code".to_string(),
+    };
+
+    // Mock server UID SEARCH ALL returns [1, 2, 3]; with before_uid=3 & batch_limit=1, returns [2] & has_more_history=true
+    let batch = coordinator
+        .sync_account_with_options(
+            &account,
+            &creds,
+            &SyncOptions {
+                phase: SyncPhase::BodiesBackfill,
+                before_uid: Some(3),
+                batch_limit: Some(1),
+                ..SyncOptions::default()
+            },
+            None,
+        )
+        .await
+        .expect("backfill before_uid=3");
+
+    assert_eq!(batch.fetched_messages.len(), 1);
+    assert_eq!(batch.fetched_messages[0].uid, Some(2));
+    assert_eq!(batch.oldest_uid, Some(2));
+    assert!(batch.has_more_history, "UID 1 still remains older than 2");
+    assert_eq!(batch.total_remote_hint, Some(2));
+
+    // mutate_imap should fall back from failed UID MOVE to UID COPY + UID STORE \Deleted + EXPUNGE
+    coordinator
+        .mutate_remote_messages(
+            &account,
+            &creds,
+            Some("INBOX"),
+            &["2".to_string()],
+            &aethermail_types::MessageMutation::MoveToFolder {
+                folder_id: "Archive".to_string(),
+            },
+        )
+        .await
+        .expect("COPY fallback should succeed");
+
+    let cmds = imap_state.lock().unwrap().commands.clone();
+    assert!(cmds.iter().any(|c| c.contains("UID MOVE 2 \"Archive\"")));
+    assert!(cmds.iter().any(|c| c.contains("UID COPY 2 \"Archive\"")));
+    assert!(cmds.iter().any(|c| c.contains("UID STORE 2 +FLAGS.SILENT (\\Deleted)")));
+    assert!(cmds.iter().any(|c| c.ends_with("EXPUNGE")));
+}
+
+#[tokio::test]
+async fn sy09_imap_idle_keepalive_and_push_event() {
+    let imap_state = Arc::new(Mutex::new(ImapMockState {
+        push_idle_exists: true,
+        defer_idle_push_to_second: true,
+        gb18030_raw_message: b"From: alert@example.com\r\nSubject: IDLE\r\n\r\nPush\r\n".to_vec(),
+        ..Default::default()
+    }));
+    let imap_port = start_imap_mock_server(Arc::clone(&imap_state)).await;
+    let account = imap_account(ProviderKind::QQ, imap_port, 0);
+    let creds = CredentialPayload::Password {
+        username: "user@qq.com".to_string(),
+        secret: "auth-code".to_string(),
+    };
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let handle = tokio::spawn(async move {
+        aethermail_sync::imap::watch_imap_idle_with_keepalive(&account, &creds, "INBOX", tx, shutdown_rx, 1).await
+    });
+
+    // Cycle 1: 1s keepalive triggers DONE and re-enters IDLE. Cycle 2 pushes `* 4 EXISTS`.
+    let mut got_push = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            if matches!(ev, CoreEvent::SyncCompleted { phase: SyncPhase::IdlePush, .. }) {
+                got_push = true;
+                break;
+            }
+        }
+    }
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+
+    assert!(got_push, "should receive IdlePush SyncCompleted after keepalive cycle");
+    assert!(imap_state.lock().unwrap().idle_count >= 2, "IDLE should restart after keepalive DONE");
 }

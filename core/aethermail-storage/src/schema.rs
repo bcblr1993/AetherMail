@@ -1,7 +1,7 @@
 use aethermail_types::{CoreError, CoreResult};
 use rusqlite::{Connection, OptionalExtension};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS accounts (
@@ -140,6 +140,22 @@ CREATE INDEX IF NOT EXISTS idx_rules_priority
     ON rules(priority ASC, id ASC);
 "#;
 
+const MIGRATION_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS pending_mutations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    folder_remote_id TEXT,
+    remote_ids_json TEXT NOT NULL,
+    mutation_json TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_pending_mutations_account
+    ON pending_mutations(account_id, id ASC);
+"#;
+
 pub fn map_sqlite_err(err: rusqlite::Error) -> CoreError {
     CoreError::Storage(err.to_string())
 }
@@ -176,26 +192,32 @@ pub fn run_migrations(conn: &Connection) -> CoreResult<u32> {
     )
     .map_err(map_sqlite_err)?;
 
-    let already_applied: Option<u32> = conn
-        .query_row(
-            "SELECT version FROM schema_migrations WHERE version = ?1",
-            [CURRENT_SCHEMA_VERSION],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(map_sqlite_err)?;
+    let apply_step = |version: u32, sql: &str| -> CoreResult<()> {
+        let already_applied: Option<u32> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = ?1",
+                [version],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?;
 
-    if already_applied.is_none() {
-        let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
-        tx.execute_batch(MIGRATION_V1).map_err(map_sqlite_err)?;
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        tx.execute(
-            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
-            rusqlite::params![CURRENT_SCHEMA_VERSION, now_ms],
-        )
-        .map_err(map_sqlite_err)?;
-        tx.commit().map_err(map_sqlite_err)?;
-    }
+        if already_applied.is_none() {
+            let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
+            tx.execute_batch(sql).map_err(map_sqlite_err)?;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                rusqlite::params![version, now_ms],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.commit().map_err(map_sqlite_err)?;
+        }
+        Ok(())
+    };
+
+    apply_step(1, MIGRATION_V1)?;
+    apply_step(CURRENT_SCHEMA_VERSION, MIGRATION_V2)?;
 
     current_schema_version(conn)
 }

@@ -730,3 +730,72 @@ fn st05_rule_crud_nested_condition_groups() {
     storage.delete_rule("rule-2").expect("delete r2");
     assert_eq!(storage.list_rules().expect("list after delete").len(), 1);
 }
+
+#[test]
+fn st06_pending_mutations_queue_and_migration_v2() {
+    let dir = TestDir::new("st06-pending-mutations");
+    let storage = StorageManager::open(dir.path()).expect("open storage");
+
+    assert_eq!(storage.schema_version().expect("schema_version"), 2);
+    assert_eq!(storage.run_migrations().expect("idempotent migrations"), 2);
+
+    let acc = make_account("acc-pend", "pend@example.com", ProviderKind::QQ);
+    let inbox = make_folder("acc-pend::INBOX", "acc-pend", "INBOX", FolderRole::Inbox);
+    storage.upsert_account(&acc).expect("upsert account");
+    storage.upsert_folder(&inbox).expect("upsert folder");
+
+    let mut m1 = make_message("acc-pend::101", "acc-pend", "acc-pend::INBOX", Utc::now());
+    m1.summary.uid = Some(101);
+    let mut m2 = make_message("acc-pend::55", "acc-pend", "acc-pend::INBOX", Utc::now());
+    m2.summary.uid = Some(55);
+    storage.upsert_messages_batch(&[m1, m2]).expect("upsert msgs");
+    assert_eq!(storage.min_inbox_uid("acc-pend").expect("min uid"), Some(55));
+
+    let id1 = storage
+        .enqueue_pending_mutation(
+            "acc-pend",
+            Some("INBOX"),
+            &["101".to_string()],
+            &MessageMutation::MarkRead(true),
+        )
+        .expect("enqueue 1");
+    let id2 = storage
+        .enqueue_pending_mutation(
+            "acc-pend",
+            Some("INBOX"),
+            &["55".to_string()],
+            &MessageMutation::MarkStarred(true),
+        )
+        .expect("enqueue 2");
+    assert_eq!(storage.count_pending_mutations(Some("acc-pend")).expect("count"), 2);
+
+    storage
+        .record_pending_mutation_failure(id1, "temporary network error")
+        .expect("record failure");
+    let listed = storage.list_pending_mutations("acc-pend", 10).expect("list pending");
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].id, id1);
+    assert_eq!(listed[0].attempts, 1);
+    assert_eq!(listed[0].last_error.as_deref(), Some("temporary network error"));
+    assert_eq!(listed[1].id, id2);
+
+    storage.delete_pending_mutation(id1).expect("delete id1");
+    assert_eq!(storage.count_pending_mutations(Some("acc-pend")).expect("count after del"), 1);
+
+    // Deleting account cascades to pending_mutations
+    storage
+        .upsert_account(&make_account("acc-other", "other@example.com", ProviderKind::Gmail))
+        .expect("upsert other");
+    storage
+        .enqueue_pending_mutation(
+            "acc-other",
+            Some("INBOX"),
+            &["999".to_string()],
+            &MessageMutation::MarkRead(false),
+        )
+        .expect("enqueue other");
+    use aethermail_types::MailStorage as _;
+    storage.delete_account("acc-pend").expect("delete acc-pend");
+    assert_eq!(storage.count_pending_mutations(Some("acc-pend")).expect("pend gone"), 0);
+    assert_eq!(storage.count_pending_mutations(Some("acc-other")).expect("other intact"), 1);
+}

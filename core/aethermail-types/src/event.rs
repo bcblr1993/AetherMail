@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::extraction::ExtractionResult;
@@ -62,6 +63,14 @@ pub enum CoreEvent {
         account_id: String,
         local_ref: String,
         error: String,
+    },
+    #[serde(rename = "oauth_tokens_refreshed")]
+    OAuthTokensRefreshed {
+        account_id: String,
+        access_token: String,
+        refresh_token: Option<String>,
+        expires_at: Option<DateTime<Utc>>,
+        scope: Option<String>,
     },
     CoreLog {
         level: String,

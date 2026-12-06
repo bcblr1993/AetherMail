@@ -189,13 +189,22 @@ async fn sync_ms_graph_inner(
         })
         .collect();
 
-    let mut next_url = options
-        .cursor
-        .clone()
-        .unwrap_or_else(|| format!("{base}/v1.0/me/mailFolders/inbox/messages/delta"));
+    let mut next_url = if options.phase == aethermail_types::SyncPhase::BodiesBackfill {
+        options
+            .page_token
+            .clone()
+            .unwrap_or_else(|| format!("{base}/v1.0/me/mailFolders/inbox/messages?$top={}&$orderby=receivedDateTime%20desc", options.batch_limit.unwrap_or(50).clamp(1, 100)))
+    } else {
+        options
+            .cursor
+            .clone()
+            .unwrap_or_else(|| format!("{base}/v1.0/me/mailFolders/inbox/messages/delta"))
+    };
     let mut fetched_messages = Vec::new();
     let mut deleted_remote_ids = Vec::new();
-    let delta_link;
+    let mut delta_link = None;
+    let mut next_page_token = None;
+    let mut has_more_history = false;
 
     loop {
         let resp = send_with_retry(&options.retry_policy, || {
@@ -278,6 +287,11 @@ async fn sync_ms_graph_inner(
         }
 
         if let Some(link) = page.next_link {
+            if options.phase == aethermail_types::SyncPhase::BodiesBackfill {
+                next_page_token = Some(link);
+                has_more_history = true;
+                break;
+            }
             next_url = link;
         } else {
             delta_link = page.delta_link;
@@ -318,6 +332,10 @@ async fn sync_ms_graph_inner(
         fetched_messages,
         deleted_remote_ids,
         updated_credentials: None,
+        oldest_uid: None,
+        next_page_token,
+        has_more_history,
+        total_remote_hint: None,
     })
 }
 

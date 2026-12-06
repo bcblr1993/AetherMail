@@ -7,6 +7,8 @@ import SwiftUI
 @Observable
 public final class AppController {
     private static let syncIntervalKey = "AetherMail.SyncIntervalSeconds"
+    private static let historySyncDaysKey = "AetherMail.HistorySyncDays"
+    private static let idlePushEnabledKey = "AetherMail.IdlePushEnabled"
 
     public var coreClient: any CoreClientProtocol
     public let keychainStore: KeychainStore
@@ -16,6 +18,12 @@ public final class AppController {
     public var isDemoMode: Bool
     public var syncIntervalSeconds: Int {
         didSet { UserDefaults.standard.set(syncIntervalSeconds, forKey: Self.syncIntervalKey) }
+    }
+    public var historySyncDays: Int {
+        didSet { UserDefaults.standard.set(historySyncDays, forKey: Self.historySyncDaysKey) }
+    }
+    public var idlePushEnabled: Bool {
+        didSet { UserDefaults.standard.set(idlePushEnabled, forKey: Self.idlePushEnabledKey) }
     }
 
     public var inboxVM: InboxViewModel
@@ -27,6 +35,7 @@ public final class AppController {
     private let draftStorage: FileDraftStorage
     private var eventLoopTask: Task<Void, Never>?
     private var backgroundSyncTask: Task<Void, Never>?
+    private var backfillTask: Task<Void, Never>?
     private var pathMonitor: NWPathMonitor?
     private var wakeObserver: NSObjectProtocol?
     private var wakeReconnectTask: Task<Void, Never>?
@@ -40,6 +49,13 @@ public final class AppController {
         self.isDemoMode = seedDemo
         let savedInterval = UserDefaults.standard.object(forKey: Self.syncIntervalKey) as? Int
         self.syncIntervalSeconds = savedInterval ?? 60
+        let savedHistoryDays = UserDefaults.standard.object(forKey: Self.historySyncDaysKey) as? Int
+        self.historySyncDays = savedHistoryDays ?? 365
+        if UserDefaults.standard.object(forKey: Self.idlePushEnabledKey) != nil {
+            self.idlePushEnabled = UserDefaults.standard.bool(forKey: Self.idlePushEnabledKey)
+        } else {
+            self.idlePushEnabled = true
+        }
 
         let dataDir: URL
         if let dirFlagIdx = CommandLine.arguments.firstIndex(of: "--data-dir"),
@@ -110,6 +126,8 @@ public final class AppController {
                 Task {
                     await NotificationService.shared.requestAuthorization()
                     await syncNow()
+                    await startIdleWatchersIfEnabled()
+                    startBackgroundBackfillLoop()
                 }
             } else if !isDemoMode && inboxVM.accounts.isEmpty {
                 showAddAccountModal = true
@@ -123,6 +141,8 @@ public final class AppController {
     public func switchToDemoMode() async {
         backgroundSyncTask?.cancel()
         backgroundSyncTask = nil
+        backfillTask?.cancel()
+        backfillTask = nil
         let demo = DemoCoreClient()
         self.coreClient = demo
         self.isDemoMode = true
@@ -242,13 +262,149 @@ public final class AppController {
         }
     }
 
+    private func loadCredentials(for account: AccountConfig) -> CredentialPayload? {
+        if account.authKind == .oauth2Pkce,
+           let tokens = try? keychainStore.loadOAuthTokens(accountId: account.id) {
+            return .oauth2(
+                accessToken: tokens.accessToken,
+                refreshToken: tokens.refreshToken,
+                expiresAt: tokens.expiresAt,
+                scope: tokens.scope
+            )
+        } else if let pwd = try? keychainStore.loadPassword(accountId: account.id) {
+            return .password(username: account.email, secret: pwd)
+        }
+        return nil
+    }
+
+    public func startIdleWatchersIfEnabled() async {
+        guard !isDemoMode, !CommandLine.arguments.contains("--capture-ui") else { return }
+        if !idlePushEnabled {
+            await stopAllIdleWatchers()
+            return
+        }
+        for acc in inboxVM.accounts where acc.syncEnabled {
+            if let creds = loadCredentials(for: acc) {
+                try? await coreClient.startIdleWatch(accountId: acc.id, credentials: creds)
+            }
+        }
+    }
+
+    public func stopAllIdleWatchers() async {
+        for acc in inboxVM.accounts {
+            try? await coreClient.stopIdleWatch(accountId: acc.id)
+        }
+    }
+
+    public func toggleBackfillPause() {
+        inboxVM.isBackfillPaused.toggle()
+        if inboxVM.isBackfillPaused {
+            backfillTask?.cancel()
+            backfillTask = nil
+            inboxVM.isBackfillingHistory = false
+        } else {
+            startBackgroundBackfillLoop()
+        }
+    }
+
+    public func startBackgroundBackfillLoop(forceRestart: Bool = false) {
+        guard !isDemoMode, !CommandLine.arguments.contains("--capture-ui") else { return }
+        if inboxVM.isBackfillPaused && !forceRestart { return }
+        if forceRestart {
+            inboxVM.isBackfillPaused = false
+        }
+        guard backfillTask == nil else { return }
+        let eligible = inboxVM.accounts.filter(\.syncEnabled)
+        guard !eligible.isEmpty else { return }
+
+        inboxVM.isBackfillingHistory = true
+        inboxVM.hasMoreHistoryToBackfill = true
+        let daysOpt: UInt32? = historySyncDays > 0 ? UInt32(historySyncDays) : nil
+
+        backfillTask = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            defer {
+                Task { @MainActor [weak self] in
+                    self?.inboxVM.isBackfillingHistory = false
+                    self?.backfillTask = nil
+                }
+            }
+
+            var beforeUids: [String: UInt32] = [:]
+            var pageTokens: [String: String] = [:]
+            var completedAccounts: Set<String> = []
+
+            while !Task.isCancelled && !self.inboxVM.isBackfillPaused {
+                let currentAccounts = self.inboxVM.accounts.filter { $0.syncEnabled && !completedAccounts.contains($0.id) }
+                if currentAccounts.isEmpty {
+                    self.inboxVM.hasMoreHistoryToBackfill = false
+                    break
+                }
+
+                var madeProgress = false
+                for acc in currentAccounts {
+                    if Task.isCancelled || self.inboxVM.isBackfillPaused { break }
+                    guard let creds = self.loadCredentials(for: acc) else {
+                        completedAccounts.insert(acc.id)
+                        continue
+                    }
+
+                    do {
+                        let res = try await self.coreClient.backfillHistory(
+                            accountId: acc.id,
+                            credentials: creds,
+                            beforeUid: beforeUids[acc.id],
+                            pageToken: pageTokens[acc.id],
+                            batchLimit: 50,
+                            historyDays: daysOpt
+                        )
+                        if res.fetchedCount > 0 {
+                            self.inboxVM.backfillFetchedTotal += Int(res.fetchedCount)
+                            madeProgress = true
+                        }
+                        if let hint = res.totalRemoteHint {
+                            self.inboxVM.backfillTotalHint = max(self.inboxVM.backfillTotalHint ?? 0, Int(hint))
+                        }
+                        if let oldest = res.oldestUid {
+                            beforeUids[acc.id] = oldest
+                        }
+                        if let nextTok = res.nextPageToken, !nextTok.isEmpty {
+                            pageTokens[acc.id] = nextTok
+                        }
+                        if !res.hasMore || res.fetchedCount == 0 {
+                            completedAccounts.insert(acc.id)
+                        }
+                    } catch {
+                        completedAccounts.insert(acc.id)
+                    }
+
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                }
+
+                if madeProgress {
+                    await self.inboxVM.loadInitial(preservingError: true)
+                }
+                if completedAccounts.count >= self.inboxVM.accounts.filter(\.syncEnabled).count {
+                    self.inboxVM.hasMoreHistoryToBackfill = false
+                    break
+                }
+            }
+        }
+    }
+
     private func scheduleReconnectSync() {
         guard !isDemoMode, !inboxVM.accounts.isEmpty else { return }
         wakeReconnectTask?.cancel()
         wakeReconnectTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard let self, !Task.isCancelled else { return }
+            for acc in self.inboxVM.accounts where acc.syncEnabled {
+                if let creds = self.loadCredentials(for: acc) {
+                    _ = try? await self.coreClient.flushPendingMutations(accountId: acc.id, credentials: creds)
+                }
+            }
             await self.inboxVM.syncAllAccounts(keychainStore: self.keychainStore, fullSync: false)
+            await self.startIdleWatchersIfEnabled()
         }
     }
 
@@ -290,6 +446,17 @@ public final class AppController {
             hasCompletedInitialSync = true
         }
 
+        if case let .oauthTokensRefreshed(accountId, accessToken, refreshToken, expiresAt, scope) = event {
+            let existing = try? keychainStore.loadOAuthTokens(accountId: accountId)
+            let updated = OAuthTokens(
+                accessToken: accessToken,
+                refreshToken: refreshToken ?? existing?.refreshToken,
+                expiresAt: expiresAt,
+                scope: scope ?? existing?.scope
+            )
+            try? keychainStore.saveOAuthTokens(updated, accountId: accountId)
+        }
+
         if case let .extractionDetected(messageId, extraction) = event,
            case let .otp(otp) = extraction.data {
             await NotificationService.shared.notifyOtpDetected(
@@ -322,8 +489,13 @@ struct RootContentView: View {
                             Task { await controller.inboxVM.renameAccount(id: acc.id, newName: newName) }
                         },
                         onDeleteAccount: { acc in
-                            Task { await controller.inboxVM.deleteAccount(id: acc.id, keychainStore: controller.keychainStore) }
-                        }
+                            Task {
+                                try? await controller.coreClient.stopIdleWatch(accountId: acc.id)
+                                await controller.inboxVM.deleteAccount(id: acc.id, keychainStore: controller.keychainStore)
+                            }
+                        },
+                        onToggleBackfillPause: { controller.toggleBackfillPause() },
+                        onTriggerBackfill: { controller.startBackgroundBackfillLoop(forceRestart: true) }
                     )
                     .frame(minWidth: 210, idealWidth: 235, maxWidth: 280)
 
@@ -385,6 +557,8 @@ struct RootContentView: View {
                             await NotificationService.shared.requestAuthorization()
                             await controller.inboxVM.loadInitial()
                             NotificationService.shared.updateDockBadge(unreadCount: controller.inboxVM.unreadTotalCount)
+                            await controller.startIdleWatchersIfEnabled()
+                            controller.startBackgroundBackfillLoop(forceRestart: true)
                         },
                         onLoadDemoData: {
                             Task {
@@ -707,11 +881,11 @@ struct RootContentView: View {
         controller.showAddAccountModal = false
 
         controller.updater.state = .available(AppcastManifest(
-            version: "1.3.1",
-            build: 6,
-            releaseDate: "2026-12-06T12:00:00Z",
-            notesMarkdown: "- 优化百万级本地索引内存占用\n- 增强 QQ 邮箱 IMAP IDLE 断线重连稳定性",
-            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v1.3.1/AetherMail-1.3.1-arm64.zip",
+            version: "1.4.1",
+            build: 7,
+            releaseDate: "2026-12-07T12:00:00Z",
+            notesMarkdown: "- 优化 IMAP IDLE 多账号连接池内存占用\n- 增强离线写回队列重试吞吐",
+            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v1.4.1/AetherMail-1.4.1-arm64.zip",
             sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             sizeBytes: 17_400_000,
             minMacos: "15.0"

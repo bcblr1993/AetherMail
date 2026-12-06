@@ -113,6 +113,25 @@ pub enum RpcCommand {
         redirect_uri: String,
         token_url_override: Option<String>,
     },
+    FlushPendingMutations {
+        account_id: String,
+        credentials: CredentialPayload,
+    },
+    StartIdleWatch {
+        account_id: String,
+        credentials: CredentialPayload,
+    },
+    StopIdleWatch {
+        account_id: String,
+    },
+    BackfillHistory {
+        account_id: String,
+        credentials: CredentialPayload,
+        before_uid: Option<u32>,
+        page_token: Option<String>,
+        batch_limit: u32,
+        history_days: Option<u32>,
+    },
     GetStorageStats,
 }
 
@@ -193,4 +212,21 @@ pub struct OAuth2TokenResult {
     pub refresh_token: Option<String>,
     pub expires_at: Option<DateTime<Utc>>,
     pub scope: Option<String>,
+}
+
+/// Response returned by `RpcCommand::FlushPendingMutations`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlushMutationsResult {
+    pub flushed: u32,
+    pub remaining: u32,
+}
+
+/// Response returned by `RpcCommand::BackfillHistory`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackfillHistoryResult {
+    pub fetched_count: u32,
+    pub oldest_uid: Option<u32>,
+    pub next_page_token: Option<String>,
+    pub has_more: bool,
+    pub total_remote_hint: Option<u32>,
 }

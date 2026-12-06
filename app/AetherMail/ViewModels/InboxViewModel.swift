@@ -17,6 +17,11 @@ public final class InboxViewModel {
     public var isLoading: Bool = false
     public var isSyncing: Bool = false
     public var isLoadingMore: Bool = false
+    public var isBackfillingHistory: Bool = false
+    public var isBackfillPaused: Bool = false
+    public var backfillFetchedTotal: Int = 0
+    public var backfillTotalHint: Int?
+    public var hasMoreHistoryToBackfill: Bool = true
     public var errorMessage: String?
     public var toastMessage: String?
 
@@ -487,6 +492,14 @@ public final class InboxViewModel {
                 try? await Task.sleep(nanoseconds: 150_000_000)
                 guard let self, !Task.isCancelled else { return }
                 await self.loadInitial(preservingError: true)
+            }
+
+        case let .syncProgress(_, _, fetched, totalHint, phase):
+            if phase == .bodiesBackfill {
+                backfillFetchedTotal = max(backfillFetchedTotal, Int(fetched))
+                if let totalHint {
+                    backfillTotalHint = Int(totalHint)
+                }
             }
 
         case let .syncFailed(_, error, authExpired):

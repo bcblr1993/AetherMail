@@ -185,6 +185,16 @@ final class InboxViewModelTests: XCTestCase {
         XCTAssertNotNil(vm.errorMessage)
         XCTAssertTrue(vm.errorMessage?.contains("缺少钥匙串凭据") == true)
     }
+
+    func testSyncProgressUpdatesBackfillCounters() async {
+        let mock = MockCoreClient()
+        let vm = InboxViewModel(coreClient: mock)
+        await vm.loadInitial()
+
+        await vm.handleCoreEvent(.syncProgress(accountId: "acc-qq", folderId: "INBOX", fetched: 30, totalHint: 120, phase: .bodiesBackfill))
+        XCTAssertEqual(vm.backfillFetchedTotal, 30)
+        XCTAssertEqual(vm.backfillTotalHint, 120)
+    }
 }
 
 private final class EmptyMockKeychainStore: KeychainStoreProtocol {

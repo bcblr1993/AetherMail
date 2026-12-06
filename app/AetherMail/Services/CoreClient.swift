@@ -24,6 +24,10 @@ public enum RpcCommand: Equatable, Sendable {
     case sendMessage(message: ComposeMessage, credentials: CredentialPayload, localRef: String)
     case beginOAuth2Pkce(provider: ProviderKind, clientId: String, redirectUri: String, authUrlOverride: String?)
     case completeOAuth2Pkce(provider: ProviderKind, clientId: String, code: String, codeVerifier: String, redirectUri: String, tokenUrlOverride: String?)
+    case flushPendingMutations(accountId: String, credentials: CredentialPayload)
+    case startIdleWatch(accountId: String, credentials: CredentialPayload)
+    case stopIdleWatch(accountId: String)
+    case backfillHistory(accountId: String, credentials: CredentialPayload, beforeUid: UInt32?, pageToken: String?, batchLimit: UInt32, historyDays: UInt32?)
     case getStorageStats
 }
 
@@ -68,6 +72,12 @@ private struct EncodedRpcRequest: Encodable {
     }
     private enum CompletePkceKeys: String, CodingKey {
         case provider, clientId = "client_id", code, codeVerifier = "code_verifier", redirectUri = "redirect_uri", tokenUrlOverride = "token_url_override"
+    }
+    private enum CredsParamsKeys: String, CodingKey {
+        case accountId = "account_id", credentials
+    }
+    private enum BackfillHistoryKeys: String, CodingKey {
+        case accountId = "account_id", credentials, beforeUid = "before_uid", pageToken = "page_token", batchLimit = "batch_limit", historyDays = "history_days"
     }
 
     func encode(to encoder: Encoder) throws {
@@ -165,6 +175,29 @@ private struct EncodedRpcRequest: Encodable {
             try p.encode(codeVerifier, forKey: .codeVerifier)
             try p.encode(redirectUri, forKey: .redirectUri)
             try p.encodeIfPresent(tokenUrlOverride, forKey: .tokenUrlOverride)
+        case let .flushPendingMutations(accountId, credentials):
+            try container.encode("flush_pending_mutations", forKey: .method)
+            var p = container.nestedContainer(keyedBy: CredsParamsKeys.self, forKey: .params)
+            try p.encode(accountId, forKey: .accountId)
+            try p.encode(credentials, forKey: .credentials)
+        case let .startIdleWatch(accountId, credentials):
+            try container.encode("start_idle_watch", forKey: .method)
+            var p = container.nestedContainer(keyedBy: CredsParamsKeys.self, forKey: .params)
+            try p.encode(accountId, forKey: .accountId)
+            try p.encode(credentials, forKey: .credentials)
+        case let .stopIdleWatch(accountId):
+            try container.encode("stop_idle_watch", forKey: .method)
+            var p = container.nestedContainer(keyedBy: AccountIdParamsKeys.self, forKey: .params)
+            try p.encode(accountId, forKey: .accountId)
+        case let .backfillHistory(accountId, credentials, beforeUid, pageToken, batchLimit, historyDays):
+            try container.encode("backfill_history", forKey: .method)
+            var p = container.nestedContainer(keyedBy: BackfillHistoryKeys.self, forKey: .params)
+            try p.encode(accountId, forKey: .accountId)
+            try p.encode(credentials, forKey: .credentials)
+            try p.encodeIfPresent(beforeUid, forKey: .beforeUid)
+            try p.encodeIfPresent(pageToken, forKey: .pageToken)
+            try p.encode(batchLimit, forKey: .batchLimit)
+            try p.encodeIfPresent(historyDays, forKey: .historyDays)
         case .getStorageStats:
             try container.encode("get_storage_stats", forKey: .method)
         }
@@ -222,9 +255,27 @@ public protocol CoreClientProtocol: Sendable {
     func sendMessage(_ message: ComposeMessage, credentials: CredentialPayload, localRef: String) async throws
     func beginOAuth2Pkce(provider: ProviderKind, clientId: String, redirectUri: String, authUrlOverride: String?) async throws -> OAuth2BeginResult
     func completeOAuth2Pkce(provider: ProviderKind, clientId: String, code: String, codeVerifier: String, redirectUri: String, tokenUrlOverride: String?) async throws -> OAuth2TokenResult
+    func flushPendingMutations(accountId: String, credentials: CredentialPayload) async throws -> FlushMutationsResult
+    func startIdleWatch(accountId: String, credentials: CredentialPayload) async throws
+    func stopIdleWatch(accountId: String) async throws
+    func backfillHistory(accountId: String, credentials: CredentialPayload, beforeUid: UInt32?, pageToken: String?, batchLimit: UInt32, historyDays: UInt32?) async throws -> BackfillHistoryResult
     func getStorageStats() async throws -> StorageStats
     func pollEvents(maxEvents: UInt32) async throws -> [CoreEvent]
     func eventStream(pollIntervalNanoseconds: UInt64) -> AsyncStream<CoreEvent>
+}
+
+public extension CoreClientProtocol {
+    func flushPendingMutations(accountId: String, credentials: CredentialPayload) async throws -> FlushMutationsResult {
+        FlushMutationsResult(flushed: 0, remaining: 0)
+    }
+
+    func startIdleWatch(accountId: String, credentials: CredentialPayload) async throws {}
+
+    func stopIdleWatch(accountId: String) async throws {}
+
+    func backfillHistory(accountId: String, credentials: CredentialPayload, beforeUid: UInt32?, pageToken: String?, batchLimit: UInt32, historyDays: UInt32?) async throws -> BackfillHistoryResult {
+        BackfillHistoryResult(fetchedCount: 0, oldestUid: nil, nextPageToken: nil, hasMore: false, totalRemoteHint: nil)
+    }
 }
 
 // MARK: - Thread-Safe C FFI Handle Box
@@ -465,6 +516,22 @@ public final class AetherCoreClient: CoreClientProtocol, Sendable {
 
     public func completeOAuth2Pkce(provider: ProviderKind, clientId: String, code: String, codeVerifier: String, redirectUri: String, tokenUrlOverride: String?) async throws -> OAuth2TokenResult {
         try await invoke(.completeOAuth2Pkce(provider: provider, clientId: clientId, code: code, codeVerifier: codeVerifier, redirectUri: redirectUri, tokenUrlOverride: tokenUrlOverride), as: OAuth2TokenResult.self)
+    }
+
+    public func flushPendingMutations(accountId: String, credentials: CredentialPayload) async throws -> FlushMutationsResult {
+        try await invoke(.flushPendingMutations(accountId: accountId, credentials: credentials), as: FlushMutationsResult.self)
+    }
+
+    public func startIdleWatch(accountId: String, credentials: CredentialPayload) async throws {
+        try await invokeVoid(.startIdleWatch(accountId: accountId, credentials: credentials))
+    }
+
+    public func stopIdleWatch(accountId: String) async throws {
+        try await invokeVoid(.stopIdleWatch(accountId: accountId))
+    }
+
+    public func backfillHistory(accountId: String, credentials: CredentialPayload, beforeUid: UInt32?, pageToken: String?, batchLimit: UInt32, historyDays: UInt32?) async throws -> BackfillHistoryResult {
+        try await invoke(.backfillHistory(accountId: accountId, credentials: credentials, beforeUid: beforeUid, pageToken: pageToken, batchLimit: batchLimit, historyDays: historyDays), as: BackfillHistoryResult.self)
     }
 
     public func getStorageStats() async throws -> StorageStats {

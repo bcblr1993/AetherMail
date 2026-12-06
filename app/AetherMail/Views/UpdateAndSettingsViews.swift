@@ -204,6 +204,18 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section("自动同步") {
+                Toggle("启用 IMAP IDLE 实时秒级收信", isOn: $controller.idlePushEnabled)
+                    .onChange(of: controller.idlePushEnabled) { _, _ in
+                        Task { await controller.startIdleWatchersIfEnabled() }
+                    }
+                Picker("历史邮件本地缓存范围", selection: $controller.historySyncDays) {
+                    Text("最近 30 天").tag(30)
+                    Text("最近 1 年（推荐）").tag(365)
+                    Text("全部历史邮件").tag(0)
+                }
+                .onChange(of: controller.historySyncDays) { _, _ in
+                    controller.startBackgroundBackfillLoop(forceRestart: true)
+                }
                 Picker("后台同步频率", selection: $controller.syncIntervalSeconds) {
                     Text("每 1 分钟").tag(60)
                     Text("每 3 分钟").tag(180)

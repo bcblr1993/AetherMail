@@ -36,6 +36,7 @@ struct GmailLabel {
 struct GmailListMessagesResponse {
     #[serde(default)]
     messages: Vec<GmailMessageRef>,
+    next_page_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -350,41 +351,58 @@ async fn sync_gmail_inner(
         })
         .collect();
 
-    let (msg_ids, next_cursor) = if let Some(start_history_id) = &options.cursor {
-        let hist_resp = send_with_retry(&options.retry_policy, || {
-            client
-                .get(format!(
-                    "{base}/gmail/v1/users/me/history?startHistoryId={start_history_id}"
-                ))
-                .bearer_auth(token)
-                .send()
-        })
-        .await?;
-        let hist: GmailHistoryResponse = hist_resp
-            .json()
-            .await
-            .map_err(|e| CoreError::Sync(format!("invalid gmail history JSON: {e}")))?;
-        let ids: Vec<String> = hist
-            .history
-            .into_iter()
-            .flat_map(|h| h.messages_added.into_iter().map(|m| m.message.id))
-            .collect();
-        (ids, hist.history_id.or_else(|| profile.history_id.clone()))
-    } else {
-        let list_resp = send_with_retry(&options.retry_policy, || {
-            client
-                .get(format!("{base}/gmail/v1/users/me/messages"))
-                .bearer_auth(token)
-                .send()
-        })
-        .await?;
-        let list: GmailListMessagesResponse = list_resp
-            .json()
-            .await
-            .map_err(|e| CoreError::Sync(format!("invalid gmail messages JSON: {e}")))?;
-        let ids = list.messages.into_iter().map(|m| m.id).collect();
-        (ids, profile.history_id)
-    };
+    let (msg_ids, next_cursor, next_page_token, has_more_history) =
+        if let Some(start_history_id) = &options.cursor {
+            let hist_resp = send_with_retry(&options.retry_policy, || {
+                client
+                    .get(format!(
+                        "{base}/gmail/v1/users/me/history?startHistoryId={start_history_id}"
+                    ))
+                    .bearer_auth(token)
+                    .send()
+            })
+            .await?;
+            let hist: GmailHistoryResponse = hist_resp
+                .json()
+                .await
+                .map_err(|e| CoreError::Sync(format!("invalid gmail history JSON: {e}")))?;
+            let ids: Vec<String> = hist
+                .history
+                .into_iter()
+                .flat_map(|h| h.messages_added.into_iter().map(|m| m.message.id))
+                .collect();
+            (
+                ids,
+                hist.history_id.or_else(|| profile.history_id.clone()),
+                None,
+                false,
+            )
+        } else {
+            let mut query_pairs = Vec::new();
+            let max_results = options.batch_limit.unwrap_or(50).clamp(1, 200);
+            query_pairs.push(("maxResults", max_results.to_string()));
+            if let Some(pt) = options.page_token.as_deref().filter(|s| !s.is_empty()) {
+                query_pairs.push(("pageToken", pt.to_string()));
+            }
+            if let Some(days) = options.history_days.filter(|&d| d > 0) {
+                query_pairs.push(("q", format!("newer_than:{days}d")));
+            }
+            let list_resp = send_with_retry(&options.retry_policy, || {
+                client
+                    .get(format!("{base}/gmail/v1/users/me/messages"))
+                    .query(&query_pairs)
+                    .bearer_auth(token)
+                    .send()
+            })
+            .await?;
+            let list: GmailListMessagesResponse = list_resp
+                .json()
+                .await
+                .map_err(|e| CoreError::Sync(format!("invalid gmail messages JSON: {e}")))?;
+            let ids = list.messages.into_iter().map(|m| m.id).collect();
+            let has_more = list.next_page_token.is_some();
+            (ids, profile.history_id, list.next_page_token, has_more)
+        };
 
     let mut fetched_messages = Vec::with_capacity(msg_ids.len());
     for id in &msg_ids {
@@ -435,6 +453,10 @@ async fn sync_gmail_inner(
         fetched_messages,
         deleted_remote_ids: Vec::new(),
         updated_credentials: None,
+        oldest_uid: None,
+        next_page_token,
+        has_more_history,
+        total_remote_hint: None,
     })
 }
 

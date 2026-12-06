@@ -43,6 +43,9 @@ pub struct SyncOptions {
     pub phase: SyncPhase,
     pub hot_window_days: u32,
     pub batch_limit: Option<u32>,
+    pub before_uid: Option<u32>,
+    pub page_token: Option<String>,
+    pub history_days: Option<u32>,
     pub retry_policy: RetryPolicy,
 }
 
@@ -53,6 +56,9 @@ impl Default for SyncOptions {
             phase: SyncPhase::Incremental,
             hot_window_days: 30,
             batch_limit: None,
+            before_uid: None,
+            page_token: None,
+            history_days: None,
             retry_policy: RetryPolicy::default(),
         }
     }
@@ -90,6 +96,10 @@ pub struct SyncBatchOutcome {
     pub fetched_messages: Vec<FetchedMessage>,
     pub deleted_remote_ids: Vec<String>,
     pub updated_credentials: Option<CredentialPayload>,
+    pub oldest_uid: Option<u32>,
+    pub next_page_token: Option<String>,
+    pub has_more_history: bool,
+    pub total_remote_hint: Option<u32>,
 }
 
 /// Queued outgoing email awaiting retryable delivery.

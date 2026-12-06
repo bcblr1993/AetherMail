@@ -17,6 +17,18 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, 
 
 use crate::schema::{configure_connection, current_schema_version, map_sqlite_err};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingMutation {
+    pub id: i64,
+    pub account_id: String,
+    pub folder_remote_id: Option<String>,
+    pub remote_ids: Vec<String>,
+    pub mutation: MessageMutation,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+    pub created_at_ms: i64,
+}
+
 #[derive(Debug)]
 struct StorageInner {
     data_dir: PathBuf,
@@ -183,6 +195,131 @@ impl StorageManager {
                 )));
             }
             Ok(())
+        })
+    }
+
+    /// Returns the lowest IMAP UID currently stored in the account's INBOX folder, if any.
+    pub fn min_inbox_uid(&self, account_id: &str) -> CoreResult<Option<u32>> {
+        self.with_reader(|conn| {
+            let val: Option<i64> = conn
+                .query_row(
+                    "SELECT MIN(m.uid)
+                     FROM messages m
+                     JOIN folders f ON m.folder_id = f.id
+                     WHERE m.account_id = ?1 AND f.role = 'inbox' AND m.uid IS NOT NULL",
+                    [account_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?
+                .flatten();
+            Ok(val.and_then(|v| u32::try_from(v).ok()))
+        })
+    }
+
+    /// Enqueues a remote-sync mutation into the durable SQLite outbox.
+    pub fn enqueue_pending_mutation(
+        &self,
+        account_id: &str,
+        folder_remote_id: Option<&str>,
+        remote_ids: &[String],
+        mutation: &MessageMutation,
+    ) -> CoreResult<i64> {
+        let remote_ids_json = to_json_string(remote_ids)?;
+        let mutation_json = to_json_string(mutation)?;
+        let now_ms = Utc::now().timestamp_millis();
+        self.with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO pending_mutations (
+                    account_id, folder_remote_id, remote_ids_json, mutation_json, attempts, last_error, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, 0, NULL, ?5)",
+                params![account_id, folder_remote_id, remote_ids_json, mutation_json, now_ms],
+            )
+            .map_err(map_sqlite_err)?;
+            Ok(conn.last_insert_rowid())
+        })
+    }
+
+    /// Lists queued mutations for an account in FIFO order.
+    pub fn list_pending_mutations(
+        &self,
+        account_id: &str,
+        limit: u32,
+    ) -> CoreResult<Vec<PendingMutation>> {
+        self.with_reader(|conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT id, account_id, folder_remote_id, remote_ids_json, mutation_json, attempts, last_error, created_at_ms
+                     FROM pending_mutations
+                     WHERE account_id = ?1
+                     ORDER BY id ASC
+                     LIMIT ?2",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(params![account_id, limit as i64], |row| {
+                    let remote_ids_json: String = row.get(3)?;
+                    let mutation_json: String = row.get(4)?;
+                    let attempts_i64: i64 = row.get(5)?;
+                    Ok(PendingMutation {
+                        id: row.get(0)?,
+                        account_id: row.get(1)?,
+                        folder_remote_id: row.get(2)?,
+                        remote_ids: from_json_str(&remote_ids_json).map_err(to_sql_conversion_err)?,
+                        mutation: from_json_str(&mutation_json).map_err(to_sql_conversion_err)?,
+                        attempts: attempts_i64.max(0) as u32,
+                        last_error: row.get(6)?,
+                        created_at_ms: row.get(7)?,
+                    })
+                })
+                .map_err(map_sqlite_err)?;
+            let mut items = Vec::new();
+            for row in rows {
+                items.push(row.map_err(map_sqlite_err)?);
+            }
+            Ok(items)
+        })
+    }
+
+    /// Removes a completed or permanently abandoned mutation from the outbox.
+    pub fn delete_pending_mutation(&self, id: i64) -> CoreResult<()> {
+        self.with_writer(|conn| {
+            conn.execute("DELETE FROM pending_mutations WHERE id = ?1", [id])
+                .map_err(map_sqlite_err)?;
+            Ok(())
+        })
+    }
+
+    /// Records a failed writeback attempt for backoff/retry accounting.
+    pub fn record_pending_mutation_failure(&self, id: i64, err: &str) -> CoreResult<()> {
+        self.with_writer(|conn| {
+            conn.execute(
+                "UPDATE pending_mutations
+                 SET attempts = attempts + 1, last_error = ?2
+                 WHERE id = ?1",
+                params![id, err],
+            )
+            .map_err(map_sqlite_err)?;
+            Ok(())
+        })
+    }
+
+    /// Returns the number of queued remote mutations (optionally scoped to an account).
+    pub fn count_pending_mutations(&self, account_id: Option<&str>) -> CoreResult<u64> {
+        self.with_reader(|conn| {
+            let count: i64 = match account_id {
+                Some(acc) => conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM pending_mutations WHERE account_id = ?1",
+                        [acc],
+                        |r| r.get(0),
+                    )
+                    .map_err(map_sqlite_err)?,
+                None => conn
+                    .query_row("SELECT COUNT(*) FROM pending_mutations", [], |r| r.get(0))
+                    .map_err(map_sqlite_err)?,
+            };
+            Ok(count.max(0) as u64)
         })
     }
 
@@ -1276,7 +1413,7 @@ fn deserialize_enum<T: serde::de::DeserializeOwned>(s: &str) -> CoreResult<T> {
         .map_err(|e| CoreError::Storage(format!("invalid enum `{s}`: {e}")))
 }
 
-fn to_json_string<T: serde::Serialize>(val: &T) -> CoreResult<String> {
+fn to_json_string<T: serde::Serialize + ?Sized>(val: &T) -> CoreResult<String> {
     serde_json::to_string(val).map_err(|e| CoreError::Storage(e.to_string()))
 }
 

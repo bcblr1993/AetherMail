@@ -551,7 +551,15 @@ async fn sync_imap_inner(
                 "UID SEARCH ALL".to_string()
             }
         }
-        SyncPhase::BodiesBackfill | SyncPhase::IdlePush => "UID SEARCH ALL".to_string(),
+        SyncPhase::BodiesBackfill => {
+            if let Some(days) = options.history_days.filter(|&d| d > 0) {
+                let since_date = Utc::now() - ChronoDuration::days(days as i64);
+                format!("UID SEARCH SINCE {}", since_date.format("%d-%b-%Y"))
+            } else {
+                "UID SEARCH ALL".to_string()
+            }
+        }
+        SyncPhase::IdlePush => "UID SEARCH ALL".to_string(),
     };
 
     let search_resp =
@@ -562,9 +570,18 @@ async fn sync_imap_inner(
             uids.retain(|&uid| uid >= floor);
         }
     }
+    if let Some(ceiling) = options.before_uid {
+        uids.retain(|&uid| uid < ceiling);
+    }
+    let total_matching = uids.len() as u32;
+    let mut has_more_history = false;
     if let Some(limit) = options.batch_limit {
-        if uids.len() > limit as usize {
-            uids = uids[uids.len() - limit as usize..].to_vec();
+        let cap = limit as usize;
+        if cap > 0 && uids.len() > cap {
+            if options.phase == SyncPhase::BodiesBackfill {
+                has_more_history = true;
+            }
+            uids = uids[uids.len() - cap..].to_vec();
         }
     }
 
@@ -640,10 +657,23 @@ async fn sync_imap_inner(
                 internal_date,
             ));
         }
+        emit(
+            event_tx,
+            CoreEvent::SyncProgress {
+                account_id: account.id.clone(),
+                folder_id: Some("INBOX".to_string()),
+                fetched: fetched_messages.len() as u32,
+                total_hint: Some(total_matching),
+                phase: options.phase,
+            },
+        );
     }
 
-    // Best-effort quick sync of Sent / Archive / Trash so sent & archived views work immediately.
-    if options.phase != SyncPhase::HeadersFast {
+    let oldest_uid = fetched_messages.iter().filter_map(|m| m.uid).min();
+
+    // Best-effort quick sync of Sent / Archive / Trash so sent & archived views work immediately,
+    // skipping secondary folders during backward historical INBOX backfill.
+    if options.phase != SyncPhase::HeadersFast && options.before_uid.is_none() {
         let secondary_roles = [FolderRole::Sent, FolderRole::Archive, FolderRole::Trash];
         for target_role in secondary_roles {
             if let Some(sec_folder) = folders.iter().find(|f| f.role == target_role) {
@@ -737,6 +767,10 @@ async fn sync_imap_inner(
         fetched_messages,
         deleted_remote_ids: Vec::new(),
         updated_credentials: None,
+        oldest_uid,
+        next_page_token: None,
+        has_more_history,
+        total_remote_hint: Some(total_matching),
     })
 }
 
@@ -777,9 +811,29 @@ pub async fn mutate_imap(
                     .await?;
             }
             MessageMutation::MoveToFolder { folder_id } => {
-                let _ = session
-                    .command(&format!("UID MOVE {uid_set} \"{folder_id}\""))
-                    .await?;
+                let escaped_target = folder_id.replace('\\', "\\\\").replace('"', "\\\"");
+                let moved = match session
+                    .command(&format!("UID MOVE {uid_set} \"{escaped_target}\""))
+                    .await
+                {
+                    Ok(resp) => resp.tagged_ok,
+                    Err(_) => false,
+                };
+                if !moved {
+                    let copy_resp = session
+                        .command(&format!("UID COPY {uid_set} \"{escaped_target}\""))
+                        .await?;
+                    if !copy_resp.tagged_ok {
+                        return Err(CoreError::Sync(format!(
+                            "IMAP MOVE/COPY to `{folder_id}` failed: {}",
+                            copy_resp.status_line
+                        )));
+                    }
+                    let _ = session
+                        .command(&format!("UID STORE {uid_set} +FLAGS.SILENT (\\Deleted)"))
+                        .await?;
+                    let _ = session.command("EXPUNGE").await?;
+                }
             }
             MessageMutation::Delete { permanent: true } => {
                 session
@@ -788,7 +842,22 @@ pub async fn mutate_imap(
                 let _ = session.command("EXPUNGE").await?;
             }
             MessageMutation::Delete { permanent: false } => {
-                let _ = session.command(&format!("UID MOVE {uid_set} \"Trash\"")).await;
+                let moved = match session.command(&format!("UID MOVE {uid_set} \"Trash\"")).await {
+                    Ok(resp) => resp.tagged_ok,
+                    Err(_) => false,
+                };
+                if !moved {
+                    if let Ok(copy_resp) = session
+                        .command(&format!("UID COPY {uid_set} \"Trash\""))
+                        .await
+                        && copy_resp.tagged_ok
+                    {
+                        let _ = session
+                            .command(&format!("UID STORE {uid_set} +FLAGS.SILENT (\\Deleted)"))
+                            .await?;
+                        let _ = session.command("EXPUNGE").await?;
+                    }
+                }
             }
             MessageMutation::AddLabel(_) | MessageMutation::RemoveLabel(_) => {}
         }
@@ -802,19 +871,46 @@ pub async fn watch_imap_idle(
     credentials: &CredentialPayload,
     folder: &str,
     event_tx: mpsc::UnboundedSender<CoreEvent>,
+    shutdown: watch::Receiver<bool>,
+) -> CoreResult<()> {
+    watch_imap_idle_with_keepalive(account, credentials, folder, event_tx, shutdown, 1200).await
+}
+
+pub async fn watch_imap_idle_with_keepalive(
+    account: &AccountConfig,
+    credentials: &CredentialPayload,
+    folder: &str,
+    event_tx: mpsc::UnboundedSender<CoreEvent>,
     mut shutdown: watch::Receiver<bool>,
+    keepalive_secs: u64,
 ) -> CoreResult<()> {
     let endpoint = imap_endpoint(account)?;
     let mut session = ImapSession::connect(&endpoint).await?;
     login_and_handshake(&mut session, account, credentials).await?;
-    session.command(&format!("SELECT \"{folder}\"")).await?;
+    let escaped_folder = folder.replace('\\', "\\\\").replace('"', "\\\"");
+    let sel_resp = session.command(&format!("SELECT \"{escaped_folder}\"")).await?;
+    if !sel_resp.tagged_ok {
+        return Err(CoreError::Sync(format!(
+            "IMAP IDLE SELECT `{folder}` failed: {}",
+            sel_resp.status_line
+        )));
+    }
+
+    let keepalive = Duration::from_secs(keepalive_secs.max(1));
+    let mut connection_lost = false;
 
     while !*shutdown.borrow() {
         let tag = session.next_tag();
         session.write_raw(&format!("{tag} IDLE\r\n")).await?;
 
         let mut line = String::new();
-        let _ = session.reader.read_line(&mut line).await; // `+ idling`
+        let ack = session.reader.read_line(&mut line).await.map_err(|e| {
+            CoreError::Sync(format!("IMAP IDLE continuation read failed: {e}"))
+        })?;
+        if ack == 0 {
+            connection_lost = true;
+            break;
+        }
 
         let mut push_exists: Option<u32> = None;
         loop {
@@ -825,9 +921,16 @@ pub async fn watch_imap_idle(
                         break;
                     }
                 }
+                _ = tokio::time::sleep(keepalive) => {
+                    // RFC 2177: exit IDLE cleanly so server doesn't drop an idle socket.
+                    break;
+                }
                 res = session.reader.read_line(&mut line) => {
                     match res {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) | Err(_) => {
+                            connection_lost = true;
+                            break;
+                        }
                         Ok(_) => {
                             let upper = line.trim().to_ascii_uppercase();
                             if upper.starts_with("* ") && upper.contains(" EXISTS") {
@@ -836,6 +939,9 @@ pub async fn watch_imap_idle(
                                     .nth(1)
                                     .and_then(|s| s.parse::<u32>().ok());
                                 break;
+                            } else if upper.starts_with("* BYE") {
+                                connection_lost = true;
+                                break;
                             }
                         }
                     }
@@ -843,13 +949,24 @@ pub async fn watch_imap_idle(
             }
         }
 
+        if connection_lost {
+            break;
+        }
+
         session.write_raw("DONE\r\n").await?;
         loop {
             line.clear();
             let n = session.reader.read_line(&mut line).await.unwrap_or(0);
-            if n == 0 || line.starts_with(&format!("{tag} ")) {
+            if n == 0 {
+                connection_lost = true;
                 break;
             }
+            if line.starts_with(&format!("{tag} ")) {
+                break;
+            }
+        }
+        if connection_lost {
+            break;
         }
 
         if let Some(exists_seq) = push_exists {
@@ -871,5 +988,8 @@ pub async fn watch_imap_idle(
     }
 
     let _ = session.command("LOGOUT").await;
+    if connection_lost && !*shutdown.borrow() {
+        return Err(CoreError::Sync("IMAP IDLE connection closed by remote".into()));
+    }
     Ok(())
 }

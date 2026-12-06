@@ -262,4 +262,46 @@ final class CoreClientTests: XCTestCase {
         XCTAssertEqual(res.code, "pkce-auth-code-99")
         XCTAssertEqual(res.state, "st-xyz")
     }
+
+    func testV14NewEventsAndResultsCodableAndLiveFfiCommands() async throws {
+        let decoder = CoreJSON.makeDecoder()
+
+        let refreshJSON = """
+        {"type":"oauth_tokens_refreshed","payload":{"account_id":"acc-gm","access_token":"tok-new","refresh_token":"ref-new","scope":"https://mail.google.com/"}}
+        """.data(using: .utf8)!
+        let decodedRefresh = try decoder.decode(CoreEvent.self, from: refreshJSON)
+        XCTAssertEqual(
+            decodedRefresh,
+            .oauthTokensRefreshed(
+                accountId: "acc-gm",
+                accessToken: "tok-new",
+                refreshToken: "ref-new",
+                expiresAt: nil,
+                scope: "https://mail.google.com/"
+            )
+        )
+
+        let bfJSON = """
+        {"fetched_count":50,"oldest_uid":1200,"next_page_token":"tok-2","has_more":true,"total_remote_hint":420}
+        """.data(using: .utf8)!
+        let bf = try decoder.decode(BackfillHistoryResult.self, from: bfJSON)
+        XCTAssertEqual(bf, BackfillHistoryResult(fetchedCount: 50, oldestUid: 1200, nextPageToken: "tok-2", hasMore: true, totalRemoteHint: 420))
+
+        let flushJSON = """
+        {"flushed":3,"remaining":1}
+        """.data(using: .utf8)!
+        let fl = try decoder.decode(FlushMutationsResult.self, from: flushJSON)
+        XCTAssertEqual(fl, FlushMutationsResult(flushed: 3, remaining: 1))
+
+        // Live C FFI test of new RPC commands (flushPendingMutations on clean account + stopIdleWatch)
+        let dir = try makeTempDataDir()
+        let client = try AetherCoreClient(config: CoreConfig(dataDir: dir.path, enableSearch: false))
+        _ = try await client.upsertAccount(SampleFixtures.qqAccount)
+        let flushEmpty = try await client.flushPendingMutations(
+            accountId: SampleFixtures.qqAccount.id,
+            credentials: .password(username: "1029384@qq.com", secret: "pw")
+        )
+        XCTAssertEqual(flushEmpty, FlushMutationsResult(flushed: 0, remaining: 0))
+        try await client.stopIdleWatch(accountId: SampleFixtures.qqAccount.id)
+    }
 }

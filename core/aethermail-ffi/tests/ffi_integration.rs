@@ -613,3 +613,253 @@ fn ffi03_multithreaded_concurrent_invoke_and_poll_stress() {
         h.join().expect("worker thread should not panic");
     }
 }
+
+#[test]
+fn ffi04_bidirectional_mutation_writeback_and_backfill_and_oauth_refresh() {
+    use std::sync::Mutex;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let imap_commands = Arc::new(Mutex::new(Vec::<String>::new()));
+    let imap_cmds_srv = Arc::clone(&imap_commands);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+
+    // 1. Local Mock IMAP server supporting UID SEARCH ALL ([1, 2, 3]), UID FETCH, and UID STORE
+    let imap_port = rt.block_on(async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let cmds = Arc::clone(&imap_cmds_srv);
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut br = BufReader::new(r);
+                    let _ = w.write_all(b"* OK Mock IMAP v1.4 Ready\r\n").await;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if br.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        cmds.lock().unwrap().push(trimmed.to_string());
+                        let mut parts = trimmed.splitn(2, ' ');
+                        let tag = parts.next().unwrap_or("A0");
+                        let upper = parts.next().unwrap_or("").to_ascii_uppercase();
+                        if upper.starts_with("CAPABILITY") {
+                            let _ = w.write_all(format!("* CAPABILITY IMAP4rev1 IDLE UIDPLUS\r\n{tag} OK\r\n").as_bytes()).await;
+                        } else if upper.starts_with("LIST") {
+                            let _ = w.write_all(format!("* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{tag} OK\r\n").as_bytes()).await;
+                        } else if upper.starts_with("SELECT") {
+                            let _ = w.write_all(format!("* 3 EXISTS\r\n* OK [UIDVALIDITY 7] valid\r\n{tag} OK\r\n").as_bytes()).await;
+                        } else if upper.starts_with("UID SEARCH") {
+                            let _ = w.write_all(format!("* SEARCH 1 2 3\r\n{tag} OK\r\n").as_bytes()).await;
+                        } else if upper.starts_with("UID FETCH") {
+                            let uid_token = upper
+                                .strip_prefix("UID FETCH ")
+                                .and_then(|r| r.split_whitespace().next())
+                                .unwrap_or("3");
+                            for part in uid_token.split(',') {
+                                let uid: u32 = part.parse().unwrap_or(3);
+                                let raw = format!("From: sender@example.com\r\nSubject: Msg UID {uid}\r\n\r\nBody {uid}\r\n");
+                                let hdr = format!("* {uid} FETCH (UID {uid} FLAGS () INTERNALDATE \"05-Dec-2026 10:00:00 +0800\" BODY[] {{{}}}\r\n", raw.len());
+                                let _ = w.write_all(hdr.as_bytes()).await;
+                                let _ = w.write_all(raw.as_bytes()).await;
+                                let _ = w.write_all(b")\r\n").await;
+                            }
+                            let _ = w.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                        } else if upper.starts_with("LOGOUT") {
+                            let _ = w.write_all(format!("* BYE\r\n{tag} OK\r\n").as_bytes()).await;
+                            break;
+                        } else {
+                            let _ = w.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    });
+
+    // 2. Local Mock Gmail HTTP + /oauth/token refresh server
+    let refresh_hits = Arc::new(Mutex::new(0u32));
+    let refresh_hits_srv = Arc::clone(&refresh_hits);
+    let gmail_base = rt.block_on(async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&refresh_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let body = if first.contains("/oauth/token") {
+                        *hits.lock().unwrap() += 1;
+                        serde_json::json!({
+                            "access_token": "fresh-tok-999",
+                            "refresh_token": "fresh-ref-999",
+                            "expires_in": 3600,
+                            "token_type": "Bearer"
+                        }).to_string()
+                    } else if first.contains("/profile") {
+                        serde_json::json!({ "emailAddress": "oauth@gmail.com", "historyId": "200" }).to_string()
+                    } else if first.contains("/labels") {
+                        serde_json::json!({ "labels": [{ "id": "INBOX", "name": "INBOX" }] }).to_string()
+                    } else {
+                        serde_json::json!({ "messages": [] }).to_string()
+                    };
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let guard = create_handle(tmp.path());
+    let now = Utc::now();
+
+    // Upsert IMAP account & run initial sync (batch_limit=25 picks UID 3? Let's test backfillHistory from before_uid=3!)
+    let imap_acc = AccountConfig {
+        id: "acc-imap-v14".into(),
+        email: "user@qq.com".into(),
+        display_name: Some("QQ".into()),
+        provider: ProviderKind::QQ,
+        auth_kind: AuthKind::AppPassword,
+        imap: Some(aethermail_types::ServerEndpoint {
+            host: "127.0.0.1".into(),
+            port: imap_port,
+            tls: aethermail_types::TlsMode::Plaintext,
+        }),
+        smtp: None,
+        oauth_client_id: None,
+        api_base_url: None,
+        sync_enabled: true,
+        created_at: now,
+        updated_at: now,
+    };
+    let imap_creds = CredentialPayload::Password {
+        username: "user@qq.com".into(),
+        secret: "auth".into(),
+    };
+    let r1: RpcResponse<AccountConfig> = invoke_json(guard.0, "up-imap", RpcCommand::UpsertAccount { account: imap_acc });
+    assert!(r1.ok);
+
+    // Backfill before_uid=3 with batch_limit=1 -> fetches UID 2 and reports oldest_uid=2, has_more=true
+    let bf1: RpcResponse<aethermail_types::BackfillHistoryResult> = invoke_json(
+        guard.0,
+        "bf-1",
+        RpcCommand::BackfillHistory {
+            account_id: "acc-imap-v14".into(),
+            credentials: imap_creds.clone(),
+            before_uid: Some(3),
+            page_token: None,
+            batch_limit: 1,
+            history_days: None,
+        },
+    );
+    let bf1_res = bf1.result.expect("backfill result");
+    assert_eq!(bf1_res.fetched_count, 1);
+    assert_eq!(bf1_res.oldest_uid, Some(2));
+    assert!(bf1_res.has_more);
+
+    // Mutate UID 2 locally (credentials cached from backfill -> background auto-flush + serialized FlushPendingMutations)
+    let mut_resp: RpcResponse<bool> = invoke_json(
+        guard.0,
+        "mut-1",
+        RpcCommand::MutateMessages {
+            message_ids: vec!["acc-imap-v14::2".into()],
+            mutation: MessageMutation::MarkRead(true),
+        },
+    );
+    assert!(mut_resp.ok);
+
+    let flush_resp: RpcResponse<aethermail_types::FlushMutationsResult> = invoke_json(
+        guard.0,
+        "flush-1",
+        RpcCommand::FlushPendingMutations {
+            account_id: "acc-imap-v14".into(),
+            credentials: imap_creds.clone(),
+        },
+    );
+    let flush_res = flush_resp.result.expect("flush result");
+    assert_eq!(flush_res.remaining, 0);
+    assert!(flush_res.flushed <= 1);
+    assert!(imap_commands.lock().unwrap().iter().any(|c| c.contains("UID STORE 2 +FLAGS.SILENT (\\Seen)")));
+
+    // Upsert Gmail account with expired OAuth2 token -> SyncAccount triggers auto refresh + CoreEvent::OAuthTokensRefreshed
+    let gmail_acc = AccountConfig {
+        id: "acc-gmail-refresh".into(),
+        email: "oauth@gmail.com".into(),
+        display_name: Some("Gmail".into()),
+        provider: ProviderKind::Gmail,
+        auth_kind: AuthKind::OAuth2Pkce,
+        imap: None,
+        smtp: None,
+        oauth_client_id: Some("cid-refresh".into()),
+        api_base_url: Some(gmail_base),
+        sync_enabled: true,
+        created_at: now,
+        updated_at: now,
+    };
+    let _: RpcResponse<AccountConfig> = invoke_json(guard.0, "up-gmail", RpcCommand::UpsertAccount { account: gmail_acc });
+    let expired_creds = CredentialPayload::OAuth2 {
+        access_token: "stale-tok".into(),
+        refresh_token: Some("old-ref".into()),
+        expires_at: Some(now - chrono::Duration::minutes(5)),
+        scope: Some("mail".into()),
+    };
+    let g_sync: RpcResponse<bool> = invoke_json(
+        guard.0,
+        "sync-gmail-refresh",
+        RpcCommand::SyncAccount {
+            account_id: "acc-gmail-refresh".into(),
+            credentials: expired_creds,
+            full_sync: false,
+        },
+    );
+    assert!(g_sync.ok);
+    assert_eq!(*refresh_hits.lock().unwrap(), 1);
+    let events = poll_events(guard.0, 64);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        CoreEvent::OAuthTokensRefreshed { account_id, access_token, .. }
+        if account_id == "acc-gmail-refresh" && access_token == "fresh-tok-999"
+    )));
+
+    // Drop first runtime (releasing Tantivy lock) then verify deterministic offline queue flush on fresh handle
+    drop(guard);
+    let guard_offline = create_handle(tmp.path());
+    let mut_star: RpcResponse<bool> = invoke_json(
+        guard_offline.0,
+        "mut-star",
+        RpcCommand::MutateMessages {
+            message_ids: vec!["acc-imap-v14::2".into()],
+            mutation: MessageMutation::MarkStarred(true),
+        },
+    );
+    assert!(mut_star.ok);
+    let flush_offline: RpcResponse<aethermail_types::FlushMutationsResult> = invoke_json(
+        guard_offline.0,
+        "flush-offline",
+        RpcCommand::FlushPendingMutations {
+            account_id: "acc-imap-v14".into(),
+            credentials: imap_creds,
+        },
+    );
+    let flush_off_res = flush_offline.result.expect("offline flush result");
+    assert_eq!(flush_off_res.flushed, 1);
+    assert_eq!(flush_off_res.remaining, 0);
+    assert!(imap_commands.lock().unwrap().iter().any(|c| c.contains("UID STORE 2 +FLAGS.SILENT (\\Flagged)")));
+}
