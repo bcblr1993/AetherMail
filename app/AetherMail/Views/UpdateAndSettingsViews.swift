@@ -229,7 +229,64 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
-            Section("自动同步与通知") {
+            Section("启动与后台常驻") {
+                HStack {
+                    Toggle("开机自动启动 AetherMail", isOn: Binding(
+                        get: { controller.launchAtLogin.isEnabled },
+                        set: { newValue in
+                            controller.launchAtLogin.setEnabled(newValue)
+                        }
+                    ))
+                    Spacer()
+                    Text(controller.launchAtLogin.status.descriptionText)
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            (controller.launchAtLogin.status == .enabled ? Color.green : Color.secondary).opacity(0.14),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(controller.launchAtLogin.status == .enabled ? .green : .secondary)
+                }
+
+                if controller.launchAtLogin.status == .requiresApproval {
+                    HStack {
+                        Text("系统要求你在登录项中手动确认开启")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        Button("打开系统登录项设置") {
+                            controller.launchAtLogin.openSystemSettings()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                if let err = controller.launchAtLogin.lastErrorMessage {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+
+                Toggle(isOn: Binding(
+                    get: { controller.launchAtLogin.launchSilentlyAtLogin },
+                    set: { controller.launchAtLogin.launchSilentlyAtLogin = $0 }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("开机时静默启动到菜单栏")
+                        Text("不弹出主窗口，后台低耗静默收信")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Toggle("关闭主窗口时保持后台常驻", isOn: Binding(
+                    get: { controller.launchAtLogin.keepRunningInMenuBarOnClose },
+                    set: { controller.launchAtLogin.keepRunningInMenuBarOnClose = $0 }
+                ))
+            }
+
+            Section("自动同步与定时收信") {
                 Toggle("新邮件与验证码桌面通知", isOn: $notificationsEnabled)
                     .onChange(of: notificationsEnabled) { _, newValue in
                         NotificationService.shared.notificationsEnabled = newValue
@@ -246,15 +303,45 @@ struct SettingsView: View {
                 .onChange(of: controller.historySyncDays) { _, _ in
                     controller.startBackgroundBackfillLoop(forceRestart: true)
                 }
-                Picker("后台同步频率", selection: $controller.syncIntervalSeconds) {
+                Picker("后台定时收信频率", selection: $controller.syncIntervalSeconds) {
                     Text("每 1 分钟").tag(60)
-                    Text("每 3 分钟").tag(180)
+                    Text("每 3 分钟（推荐）").tag(180)
                     Text("每 5 分钟").tag(300)
                     Text("每 15 分钟").tag(900)
+                    Text("每 30 分钟").tag(1800)
                     Text("仅手动同步").tag(0)
                 }
                 .onChange(of: controller.syncIntervalSeconds) { _, _ in
                     controller.restartBackgroundSyncLoop()
+                }
+                Toggle("低电量模式自动降频省电", isOn: Binding(
+                    get: { controller.syncScheduler.lowPowerAdaptiveEnabled },
+                    set: { controller.syncScheduler.lowPowerAdaptiveEnabled = $0 }
+                ))
+
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(syncRuntimeStatusLabel)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if let lastSync = controller.syncScheduler.lastSyncAt {
+                            Text("上次同步：\(lastSync.formatted(date: .omitted, time: .shortened)) · \(controller.syncScheduler.lastSyncSummary ?? "就绪")")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    Spacer()
+                    if controller.syncIntervalSeconds > 0 {
+                        Button(controller.syncScheduler.isPaused ? "恢复" : "暂停") {
+                            controller.toggleScheduledSyncPause()
+                        }
+                        .controlSize(.small)
+                    }
+                    Button("立即同步") {
+                        Task { await controller.syncNow() }
+                    }
+                    .controlSize(.small)
+                    .disabled(controller.syncScheduler.isSyncing || controller.inboxVM.isSyncing)
                 }
             }
 
@@ -315,7 +402,10 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 560, height: 520)
+        .frame(width: 580, height: 600)
+        .onAppear {
+            controller.launchAtLogin.refreshStatus()
+        }
         .alert("重命名邮箱", isPresented: Binding(
             get: { accountPendingRename != nil },
             set: { if !$0 { accountPendingRename = nil } }
@@ -357,6 +447,26 @@ struct SettingsView: View {
                 Text("将移除 \(target.email) 及其本地缓存邮件和钥匙串凭据。")
             }
         }
+    }
+    private var syncRuntimeStatusLabel: String {
+        if controller.syncScheduler.isSyncing || controller.inboxVM.isSyncing {
+            return "正在同步全部账号…"
+        }
+        if !controller.syncScheduler.isNetworkAvailable {
+            return "网络离线 · 已暂停定时轮询"
+        }
+        if controller.syncScheduler.isPaused {
+            return "定时收信已手动暂停"
+        }
+        let effective = controller.syncScheduler.effectiveIntervalSeconds
+        if effective <= 0 {
+            return "当前为仅手动同步模式"
+        }
+        if let next = controller.syncScheduler.nextSyncAt {
+            let suffix = controller.syncScheduler.isLowPowerMode && controller.syncScheduler.lowPowerAdaptiveEnabled ? "（低电量降频中）" : ""
+            return "下次定时收信：\(next.formatted(date: .omitted, time: .shortened))\(suffix)"
+        }
+        return "定时调度准备就绪"
     }
 }
 

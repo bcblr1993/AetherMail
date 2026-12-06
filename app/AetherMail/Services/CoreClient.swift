@@ -262,9 +262,25 @@ public protocol CoreClientProtocol: Sendable {
     func getStorageStats() async throws -> StorageStats
     func pollEvents(maxEvents: UInt32) async throws -> [CoreEvent]
     func eventStream(pollIntervalNanoseconds: UInt64) -> AsyncStream<CoreEvent>
+    func eventBatchStream(pollIntervalNanoseconds: UInt64) -> AsyncStream<[CoreEvent]>
 }
 
 public extension CoreClientProtocol {
+    func eventBatchStream(pollIntervalNanoseconds: UInt64) -> AsyncStream<[CoreEvent]> {
+        AsyncStream { continuation in
+            let task = Task {
+                for await event in eventStream(pollIntervalNanoseconds: pollIntervalNanoseconds) {
+                    if Task.isCancelled { break }
+                    continuation.yield([event])
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
     func flushPendingMutations(accountId: String, credentials: CredentialPayload) async throws -> FlushMutationsResult {
         FlushMutationsResult(flushed: 0, remaining: 0)
     }
@@ -357,7 +373,9 @@ private final class CoreHandleBox: @unchecked Sendable {
 public final class AetherCoreClient: CoreClientProtocol, Sendable {
     public let config: CoreConfig
     private let handleBox: CoreHandleBox
-    private let ffiQueue = DispatchQueue(label: "com.aethermail.ffi", attributes: .concurrent)
+    private let interactiveQueue = DispatchQueue(label: "com.aethermail.ffi.interactive", qos: .userInitiated, attributes: .concurrent)
+    private let backgroundSyncQueue = DispatchQueue(label: "com.aethermail.ffi.sync", qos: .utility, attributes: .concurrent)
+    private let eventWaitQueue = DispatchQueue(label: "com.aethermail.ffi.events", qos: .utility)
 
     public init(config: CoreConfig) throws {
         self.config = config
@@ -380,14 +398,47 @@ public final class AetherCoreClient: CoreClientProtocol, Sendable {
         }
     }
 
+    private func queue(for command: RpcCommand) -> DispatchQueue {
+        switch command {
+        case .syncAccount,
+             .backfillHistory,
+             .flushPendingMutations,
+             .sendMessage,
+             .startIdleWatch,
+             .stopIdleWatch,
+             .runRuleBackfill:
+            return backgroundSyncQueue
+        case .ping,
+             .listAccounts,
+             .upsertAccount,
+             .deleteAccount,
+             .listFolders,
+             .listMessages,
+             .getMessage,
+             .mutateMessages,
+             .getAttachmentBytes,
+             .searchMessages,
+             .parseSearchQuery,
+             .listExtractions,
+             .listRules,
+             .upsertRule,
+             .deleteRule,
+             .beginOAuth2Pkce,
+             .completeOAuth2Pkce,
+             .getStorageStats:
+            return interactiveQueue
+        }
+    }
+
     public func invokeRaw(_ request: RpcRequest) async throws -> Data {
         let data = try Self.encodeRequest(request)
         guard let requestString = String(data: data, encoding: .utf8) else {
             throw CoreClientError.encodingFailed("Request JSON is not valid UTF-8")
         }
         let box = self.handleBox
+        let targetQueue = queue(for: request.command)
         return try await withCheckedThrowingContinuation { continuation in
-            ffiQueue.async {
+            targetQueue.async {
                 do {
                     let responseData = try box.invoke(requestJSON: requestString)
                     continuation.resume(returning: responseData)
@@ -552,7 +603,7 @@ public final class AetherCoreClient: CoreClientProtocol, Sendable {
     public func pollEvents(maxEvents: UInt32) async throws -> [CoreEvent] {
         let box = self.handleBox
         let data: Data = try await withCheckedThrowingContinuation { continuation in
-            ffiQueue.async {
+            eventWaitQueue.async {
                 do {
                     let eventData = try box.pollEvents(maxEvents: maxEvents)
                     continuation.resume(returning: eventData)
@@ -571,7 +622,7 @@ public final class AetherCoreClient: CoreClientProtocol, Sendable {
     public func waitEvents(maxEvents: UInt32, timeoutMs: UInt32) async throws -> [CoreEvent] {
         let box = self.handleBox
         let data: Data = try await withCheckedThrowingContinuation { continuation in
-            ffiQueue.async {
+            eventWaitQueue.async {
                 do {
                     let eventData = try box.waitEvents(maxEvents: maxEvents, timeoutMs: timeoutMs)
                     continuation.resume(returning: eventData)
@@ -596,6 +647,28 @@ public final class AetherCoreClient: CoreClientProtocol, Sendable {
                     if let events = try? await self.waitEvents(maxEvents: 64, timeoutMs: timeoutMs) {
                         for event in events {
                             continuation.yield(event)
+                        }
+                    } else {
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                    }
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
+    public func eventBatchStream(pollIntervalNanoseconds: UInt64 = 5_000_000_000) -> AsyncStream<[CoreEvent]> {
+        let timeoutMs = UInt32(max(250, min(pollIntervalNanoseconds / 1_000_000, 10_000)))
+        return AsyncStream { continuation in
+            let task = Task { [weak self] in
+                while !Task.isCancelled {
+                    guard let self else { break }
+                    if let events = try? await self.waitEvents(maxEvents: 64, timeoutMs: timeoutMs) {
+                        if !events.isEmpty {
+                            continuation.yield(events)
                         }
                     } else {
                         try? await Task.sleep(nanoseconds: 250_000_000)

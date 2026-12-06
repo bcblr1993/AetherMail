@@ -58,6 +58,70 @@ private func relativeTimestamp(_ date: Date) -> String {
 
 // MARK: - Pane 1: Sidebar
 
+struct SidebarRowFramesPreferenceKey: PreferenceKey {
+    static let defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+private extension View {
+    func reportSidebarRowFrame(_ rowId: String) -> some View {
+        background {
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: SidebarRowFramesPreferenceKey.self,
+                    value: [rowId: proxy.frame(in: .named("sidebar-pane"))]
+                )
+            }
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+private struct SidebarRowButtonStyle: ButtonStyle {
+    var isActive: Bool
+    var cornerRadius: CGFloat = 8
+
+    func makeBody(configuration: Configuration) -> some View {
+        SidebarRowButtonBody(
+            configuration: configuration,
+            isActive: isActive,
+            cornerRadius: cornerRadius
+        )
+    }
+}
+
+private struct SidebarRowButtonBody: View {
+    let configuration: ButtonStyle.Configuration
+    let isActive: Bool
+    let cornerRadius: CGFloat
+    @State private var isHovered = false
+
+    var body: some View {
+        configuration.label
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(fillColor, in: RoundedRectangle(cornerRadius: cornerRadius))
+            .contentShape(RoundedRectangle(cornerRadius: cornerRadius))
+            .onHover { isHovered = $0 }
+    }
+
+    private var fillColor: Color {
+        if isActive {
+            return configuration.isPressed
+                ? Color.accentColor.opacity(0.22)
+                : Color.accentColor.opacity(0.15)
+        }
+        if configuration.isPressed {
+            return Color.primary.opacity(0.10)
+        }
+        if isHovered {
+            return Color.primary.opacity(0.06)
+        }
+        return .clear
+    }
+}
+
 struct SidebarPaneView: View {
     let inboxVM: InboxViewModel
     let rulesVM: RulesViewModel
@@ -152,6 +216,9 @@ struct SidebarPaneView: View {
                                 .buttonStyle(.plain)
                                 .font(.caption)
                                 .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 2)
+                                .contentShape(Rectangle())
                         }
                         .padding(.horizontal, 10)
                         .padding(.bottom, 2)
@@ -170,6 +237,7 @@ struct SidebarPaneView: View {
                     }
                 }
                 .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             Divider()
@@ -184,23 +252,24 @@ struct SidebarPaneView: View {
                         Text("自动化规则引擎")
                             .font(.callout)
                             .fontWeight(.medium)
-                        Spacer()
+                            .lineLimit(1)
+                        Spacer(minLength: 8)
                         Text("\(rulesVM.enabledRulesCount) 启用")
                             .font(.caption.monospacedDigit())
+                            .lineLimit(1)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 5))
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
-                    .background(
-                        inboxVM.selectedView == .rules
-                            ? Color.accentColor.opacity(0.15)
-                            : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 8)
-                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(RoundedRectangle(cornerRadius: 8))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(SidebarRowButtonStyle(isActive: inboxVM.selectedView == .rules))
+                .contentShape(RoundedRectangle(cornerRadius: 8))
+                .reportSidebarRowFrame("sidebar-row-rules")
+                .accessibilityIdentifier("sidebar-row-rules")
 
                 if inboxVM.isBackfillingHistory || inboxVM.isBackfillPaused {
                     HStack(spacing: 6) {
@@ -242,6 +311,7 @@ struct SidebarPaneView: View {
             }
             .padding(10)
         }
+        .coordinateSpace(name: "sidebar-pane")
         .background(.ultraThinMaterial)
         .alert("重命名邮箱显示名称", isPresented: Binding(
             get: { accountPendingRename != nil },
@@ -303,6 +373,21 @@ struct SidebarPaneView: View {
         }
     }
 
+    private func sidebarAccessibilityId(for view: SidebarView) -> String {
+        switch view {
+        case .unified: return "sidebar-row-unified"
+        case .starred: return "sidebar-row-starred"
+        case .sent: return "sidebar-row-sent"
+        case .archive: return "sidebar-row-archive"
+        case .trash: return "sidebar-row-trash"
+        case .otp: return "sidebar-row-otp"
+        case .bill: return "sidebar-row-bill"
+        case .logistics: return "sidebar-row-logistics"
+        case let .account(id): return "sidebar-row-account-\(id)"
+        case .rules: return "sidebar-row-rules"
+        }
+    }
+
     private func sidebarRow(
         view: SidebarView,
         title: String,
@@ -324,10 +409,12 @@ struct SidebarPaneView: View {
                     .font(.callout)
                     .fontWeight(isActive ? .semibold : .regular)
                     .foregroundStyle(isActive ? Color.accentColor : .primary)
-                Spacer()
+                    .lineLimit(1)
+                Spacer(minLength: 8)
                 Text(badge)
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(pillBadge ? .primary : .secondary)
+                    .lineLimit(1)
                     .padding(.horizontal, pillBadge ? 6 : 0)
                     .padding(.vertical, pillBadge ? 2 : 0)
                     .background(
@@ -337,12 +424,13 @@ struct SidebarPaneView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .background(
-                isActive ? Color.accentColor.opacity(0.15) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 8)
-            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(RoundedRectangle(cornerRadius: 8))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SidebarRowButtonStyle(isActive: isActive))
+        .contentShape(RoundedRectangle(cornerRadius: 8))
+        .reportSidebarRowFrame(sidebarAccessibilityId(for: view))
+        .accessibilityIdentifier(sidebarAccessibilityId(for: view))
     }
 
     private func accountRow(_ account: AccountConfig) -> some View {
@@ -364,19 +452,21 @@ struct SidebarPaneView: View {
                         .truncationMode(.middle)
                         .foregroundStyle(.secondary)
                 }
-                Spacer()
+                Spacer(minLength: 8)
                 Text(account.provider.protocolTag)
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .background(
-                isActive ? Color.accentColor.opacity(0.15) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 8)
-            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(RoundedRectangle(cornerRadius: 8))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SidebarRowButtonStyle(isActive: isActive))
+        .contentShape(RoundedRectangle(cornerRadius: 8))
+        .reportSidebarRowFrame("sidebar-row-account-\(account.id)")
+        .accessibilityIdentifier("sidebar-row-account-\(account.id)")
         .contextMenu {
             Button("立即同步此账号") { onSyncAccount(account) }
             Button("重命名邮箱…") {
@@ -525,6 +615,7 @@ struct MailListPaneView: View {
                                         selected ? Color.accentColor : Color.secondary.opacity(0.12),
                                         in: Capsule()
                                     )
+                                    .contentShape(Capsule())
                             }
                             .buttonStyle(.plain)
                         }
@@ -712,6 +803,7 @@ private struct MailRowView: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
         .background(
             isSelected ? Color.accentColor.opacity(0.14) : Color.clear,
@@ -721,6 +813,7 @@ private struct MailRowView: View {
             RoundedRectangle(cornerRadius: 10)
                 .stroke(isSelected ? Color.accentColor.opacity(0.35) : Color.clear, lineWidth: 1)
         )
+        .contentShape(RoundedRectangle(cornerRadius: 10))
     }
 
     private var hasBadges: Bool {
@@ -1084,6 +1177,7 @@ struct ReadingPaneView: View {
                                         .font(.caption2.monospaced())
                                         .foregroundStyle(.secondary)
                                 }
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
 
@@ -1102,6 +1196,8 @@ struct ReadingPaneView: View {
                                 Image(systemName: "arrow.down.circle")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                                    .padding(4)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .help("另存为…")

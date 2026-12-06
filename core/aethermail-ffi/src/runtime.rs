@@ -80,7 +80,10 @@ impl CoreRuntime {
             && search_idx.doc_count().unwrap_or(0) == 0
             && inner.storage.stats().is_ok_and(|st| st.message_count > 0)
         {
-            let _ = inner.reindex_account_scope(None);
+            let bg = Arc::clone(&inner);
+            tokio_rt.spawn_blocking(move || {
+                let _ = bg.reindex_account_scope(None);
+            });
         }
 
         Ok(Self {

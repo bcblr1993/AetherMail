@@ -10,9 +10,10 @@ APP_BIN="${APP_PATH}/Contents/MacOS/AetherMail"
 PLIST_PATH="${APP_PATH}/Contents/Info.plist"
 EXPECTED_TEAM_ID="5984KQD4D7"
 
-MIN_TOTAL_SWIFT_TESTS=50
+MIN_TOTAL_SWIFT_TESTS=65
 MIN_CORE_UI_E2E_TESTS=7
 MIN_UPDATER_E2E_TESTS=4
+MIN_LAUNCH_SYNC_TESTS=6
 
 SMOKE_PID=""
 CAP_PID=""
@@ -75,16 +76,17 @@ XCTEST_LOG="$(mktemp /tmp/aethermail-xctest.XXXXXX.log)"
 )
 
 echo "============================================================"
-echo "[5/9] Verifying Swift Unit, CoreUI E2E & Updater E2E test counts"
+echo "[5/9] Verifying Swift Unit, CoreUI E2E, Updater E2E & Launch/Sync counts"
 echo "============================================================"
-python3 - "${XCTEST_LOG}" "${MIN_TOTAL_SWIFT_TESTS}" "${MIN_CORE_UI_E2E_TESTS}" "${MIN_UPDATER_E2E_TESTS}" <<'PY'
+python3 - "${XCTEST_LOG}" "${MIN_TOTAL_SWIFT_TESTS}" "${MIN_CORE_UI_E2E_TESTS}" "${MIN_UPDATER_E2E_TESTS}" "${MIN_LAUNCH_SYNC_TESTS}" <<'PY'
 import re
 import sys
 
-log_path, min_total_s, min_core_s, min_upd_s = sys.argv[1:5]
+log_path, min_total_s, min_core_s, min_upd_s, min_launch_s = sys.argv[1:6]
 min_total = int(min_total_s)
 min_core = int(min_core_s)
 min_upd = int(min_upd_s)
+min_launch = int(min_launch_s)
 
 with open(log_path, "r", encoding="utf-8", errors="replace") as f:
     text = f.read()
@@ -107,6 +109,7 @@ required = [
     ("AetherMailTests.xctest", min_total),
     ("CoreUIEndToEndTests", min_core),
     ("UpdaterEndToEndTests", min_upd),
+    ("LaunchAndScheduledSyncTests", min_launch),
 ]
 
 errors = []

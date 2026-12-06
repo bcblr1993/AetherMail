@@ -8,11 +8,35 @@ final class AetherMailAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
+        let silentLaunch = LaunchAtLoginService.wasLaunchedAsLoginItem()
+            && controller.launchAtLogin.launchSilentlyAtLogin
+            && !CommandLine.arguments.contains("--capture-ui")
+
         Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 150_000_000)
-            self?.ensureMainWindowVisible()
+            await self?.controller.bootstrap()
         }
+
+        if silentLaunch {
+            NSApp.windows.forEach { $0.orderOut(nil) }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                NSApp.windows.forEach { window in
+                    if window.identifier?.rawValue == "main" || window.title == "AetherMail" {
+                        window.orderOut(nil)
+                    }
+                }
+            }
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                self?.ensureMainWindowVisible()
+            }
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        !controller.launchAtLogin.keepRunningInMenuBarOnClose
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

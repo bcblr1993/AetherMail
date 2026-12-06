@@ -6,7 +6,6 @@ import SwiftUI
 @MainActor
 @Observable
 public final class AppController {
-    private static let syncIntervalKey = "AetherMail.SyncIntervalSeconds"
     private static let historySyncDaysKey = "AetherMail.HistorySyncDays"
     private static let idlePushEnabledKey = "AetherMail.IdlePushEnabled"
 
@@ -15,9 +14,12 @@ public final class AppController {
     public let sanitizer: HTMLSanitizer
     public let updater: AppUpdaterService
     public let avatarService: AccountAvatarService
+    public let launchAtLogin: LaunchAtLoginService
+    public let syncScheduler: BackgroundSyncScheduler
     public var isDemoMode: Bool
     public var syncIntervalSeconds: Int {
-        didSet { UserDefaults.standard.set(syncIntervalSeconds, forKey: Self.syncIntervalKey) }
+        get { syncScheduler.intervalSeconds }
+        set { syncScheduler.intervalSeconds = newValue }
     }
     public var historySyncDays: Int {
         didSet { UserDefaults.standard.set(historySyncDays, forKey: Self.historySyncDaysKey) }
@@ -34,7 +36,6 @@ public final class AppController {
 
     private let draftStorage: FileDraftStorage
     private var eventLoopTask: Task<Void, Never>?
-    private var backgroundSyncTask: Task<Void, Never>?
     private var backfillTask: Task<Void, Never>?
     private var pathMonitor: NWPathMonitor?
     private var wakeObserver: NSObjectProtocol?
@@ -47,9 +48,9 @@ public final class AppController {
         self.sanitizer = HTMLSanitizer()
         self.updater = AppUpdaterService()
         self.avatarService = AccountAvatarService()
+        self.launchAtLogin = LaunchAtLoginService()
+        self.syncScheduler = BackgroundSyncScheduler()
         self.isDemoMode = seedDemo
-        let savedInterval = UserDefaults.standard.object(forKey: Self.syncIntervalKey) as? Int
-        self.syncIntervalSeconds = savedInterval ?? 60
         let savedHistoryDays = UserDefaults.standard.object(forKey: Self.historySyncDaysKey) as? Int
         self.historySyncDays = savedHistoryDays ?? 365
         if UserDefaults.standard.object(forKey: Self.idlePushEnabledKey) != nil {
@@ -142,8 +143,7 @@ public final class AppController {
     }
 
     public func switchToDemoMode() async {
-        backgroundSyncTask?.cancel()
-        backgroundSyncTask = nil
+        syncScheduler.stop()
         backfillTask?.cancel()
         backfillTask = nil
         let demo = DemoCoreClient()
@@ -160,11 +160,16 @@ public final class AppController {
         inboxVM.toastMessage = "已加载示例数据（Gmail · QQ 邮箱 · Outlook）"
     }
 
-    public func syncNow(fullSync: Bool = false) async {
+    public func syncNow(fullSync: Bool = false, manual: Bool = true) async {
         if isDemoMode {
             await simulateIncomingMail()
         } else {
-            await inboxVM.syncAllAccounts(keychainStore: keychainStore, fullSync: fullSync)
+            await inboxVM.syncAllAccounts(
+                keychainStore: keychainStore,
+                fullSync: fullSync,
+                manual: manual,
+                scheduler: syncScheduler
+            )
         }
     }
 
@@ -206,9 +211,7 @@ public final class AppController {
         if let demo = coreClient as? DemoCoreClient {
             await demo.simulateIncomingOtpMail()
             let events = (try? await demo.pollEvents(maxEvents: 16)) ?? []
-            for ev in events {
-                await handleEvent(ev)
-            }
+            await handleEventBatch(events)
             if let firstOtp = inboxVM.messages.first,
                let ext = inboxVM.extractionsByMessageId[firstOtp.id],
                case let .otp(otp) = ext.data {
@@ -223,18 +226,24 @@ public final class AppController {
     }
 
     public func restartBackgroundSyncLoop() {
-        backgroundSyncTask?.cancel()
-        backgroundSyncTask = nil
-        guard !isDemoMode, syncIntervalSeconds > 0 else { return }
-        let intervalNs = UInt64(syncIntervalSeconds) * 1_000_000_000
-        backgroundSyncTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: intervalNs)
-                guard let self, !Task.isCancelled else { break }
-                if !self.inboxVM.accounts.isEmpty {
-                    await self.inboxVM.syncAllAccounts(keychainStore: self.keychainStore, fullSync: false)
-                }
-            }
+        syncScheduler.stop()
+        guard !isDemoMode, !CommandLine.arguments.contains("--capture-ui") else { return }
+        syncScheduler.start { [weak self] in
+            guard let self, !self.inboxVM.accounts.isEmpty else { return }
+            await self.inboxVM.syncAllAccounts(
+                keychainStore: self.keychainStore,
+                fullSync: false,
+                manual: false,
+                scheduler: self.syncScheduler
+            )
+        }
+    }
+
+    public func toggleScheduledSyncPause() {
+        if syncScheduler.isPaused {
+            syncScheduler.resume()
+        } else {
+            syncScheduler.pause()
         }
     }
 
@@ -252,16 +261,27 @@ public final class AppController {
             }
         }
         if pathMonitor == nil {
-            let monitor = NWPathMonitor()
-            monitor.pathUpdateHandler = { [weak self] path in
-                if path.status == .satisfied {
-                    Task { @MainActor [weak self] in
-                        self?.scheduleReconnectSync()
-                    }
-                }
+            pathMonitor = Self.createPathMonitor(target: self)
+        }
+    }
+
+    nonisolated private static func createPathMonitor(target: AppController) -> NWPathMonitor {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak target] path in
+            let available = (path.status == .satisfied)
+            Task { @MainActor [weak target] in
+                target?.handleNetworkReachabilityChange(available)
             }
-            monitor.start(queue: DispatchQueue(label: "com.aethermail.netmonitor"))
-            pathMonitor = monitor
+        }
+        monitor.start(queue: DispatchQueue(label: "com.aethermail.netmonitor"))
+        return monitor
+    }
+
+    private func handleNetworkReachabilityChange(_ available: Bool) {
+        let wasOffline = !syncScheduler.isNetworkAvailable
+        syncScheduler.setNetworkAvailable(available)
+        if available && (wasOffline || syncScheduler.lastSyncAt == nil) {
+            scheduleReconnectSync()
         }
     }
 
@@ -409,72 +429,81 @@ public final class AppController {
                     _ = try? await self.coreClient.flushPendingMutations(accountId: acc.id, credentials: creds)
                 }
             }
-            await self.inboxVM.syncAllAccounts(keychainStore: self.keychainStore, fullSync: false)
+            await self.inboxVM.syncAllAccounts(
+                keychainStore: self.keychainStore,
+                fullSync: false,
+                manual: false,
+                scheduler: self.syncScheduler
+            )
             await self.startIdleWatchersIfEnabled()
         }
     }
 
     private func startEventLoop() {
         eventLoopTask?.cancel()
-        let stream = coreClient.eventStream(pollIntervalNanoseconds: 5_000_000_000)
+        let stream = coreClient.eventBatchStream(pollIntervalNanoseconds: 5_000_000_000)
         eventLoopTask = Task { [weak self] in
-            for await event in stream {
+            for await events in stream {
                 guard let self, !Task.isCancelled else { break }
-                await self.handleEvent(event)
+                await self.handleEventBatch(events)
             }
         }
     }
 
-    private func handleEvent(_ event: CoreEvent) async {
+    private func handleEventBatch(_ events: [CoreEvent]) async {
         let existingIds = Set(inboxVM.messages.map(\.id))
-        await inboxVM.handleCoreEvent(event)
-        rulesVM.handleCoreEvent(event)
+        await inboxVM.handleCoreEventBatch(events)
+        for event in events {
+            rulesVM.handleCoreEvent(event)
+        }
         NotificationService.shared.updateDockBadge(unreadCount: inboxVM.unreadTotalCount)
 
-        if case let .messagesChanged(accountId, _, messageIds) = event,
-           hasCompletedInitialSync,
-           !CommandLine.arguments.contains("--capture-ui") {
-            let accName = inboxVM.accounts.first(where: { $0.id == accountId })?.displayName
-            let freshUnread = inboxVM.messages.filter { msg in
-                !msg.isRead && !existingIds.contains(msg.id) && messageIds.contains(msg.id)
+        for event in events {
+            if case let .messagesChanged(accountId, _, messageIds) = event,
+               hasCompletedInitialSync,
+               !CommandLine.arguments.contains("--capture-ui") {
+                let accName = inboxVM.accounts.first(where: { $0.id == accountId })?.displayName
+                let freshUnread = inboxVM.messages.filter { msg in
+                    !msg.isRead && !existingIds.contains(msg.id) && messageIds.contains(msg.id)
+                }
+                for msg in freshUnread.prefix(3) {
+                    let sender = msg.from.name?.isEmpty == false ? (msg.from.name ?? msg.from.address) : msg.from.address
+                    await NotificationService.shared.notifyNewMessage(
+                        from: sender,
+                        subject: msg.subject,
+                        snippet: msg.snippet,
+                        accountName: accName,
+                        messageId: msg.id
+                    )
+                }
+            } else if case .syncCompleted = event {
+                hasCompletedInitialSync = true
             }
-            for msg in freshUnread.prefix(3) {
-                let sender = msg.from.name?.isEmpty == false ? (msg.from.name ?? msg.from.address) : msg.from.address
-                await NotificationService.shared.notifyNewMessage(
-                    from: sender,
-                    subject: msg.subject,
-                    snippet: msg.snippet,
-                    accountName: accName,
-                    messageId: msg.id
+
+            if case let .oauthTokensRefreshed(accountId, accessToken, refreshToken, expiresAt, scope) = event {
+                let existing = try? keychainStore.loadOAuthTokens(accountId: accountId)
+                let updated = OAuthTokens(
+                    accessToken: accessToken,
+                    refreshToken: refreshToken ?? existing?.refreshToken,
+                    expiresAt: expiresAt ?? existing?.expiresAt,
+                    scope: scope ?? existing?.scope
                 )
+                try? keychainStore.saveOAuthTokens(updated, accountId: accountId)
             }
-        } else if case .syncCompleted = event {
-            hasCompletedInitialSync = true
-        }
 
-        if case let .oauthTokensRefreshed(accountId, accessToken, refreshToken, expiresAt, scope) = event {
-            let existing = try? keychainStore.loadOAuthTokens(accountId: accountId)
-            let updated = OAuthTokens(
-                accessToken: accessToken,
-                refreshToken: refreshToken ?? existing?.refreshToken,
-                expiresAt: expiresAt ?? existing?.expiresAt,
-                scope: scope ?? existing?.scope
-            )
-            try? keychainStore.saveOAuthTokens(updated, accountId: accountId)
-        }
-
-        if case let .extractionDetected(messageId, extraction) = event,
-           case let .otp(otp) = extraction.data,
-           hasCompletedInitialSync,
-           !CommandLine.arguments.contains("--capture-ui") {
-            let matchingMsg = inboxVM.messages.first(where: { $0.id == messageId })
-            let isRecentUnread = matchingMsg.map { !$0.isRead && Date().timeIntervalSince($0.receivedAt) < 1800 } ?? true
-            if isRecentUnread {
-                await NotificationService.shared.notifyOtpDetected(
-                    code: otp.code,
-                    serviceName: otp.serviceName,
-                    messageId: messageId
-                )
+            if case let .extractionDetected(messageId, extraction) = event,
+               case let .otp(otp) = extraction.data,
+               hasCompletedInitialSync,
+               !CommandLine.arguments.contains("--capture-ui") {
+                let matchingMsg = inboxVM.messages.first(where: { $0.id == messageId })
+                let isRecentUnread = matchingMsg.map { !$0.isRead && Date().timeIntervalSince($0.receivedAt) < 1800 } ?? true
+                if isRecentUnread {
+                    await NotificationService.shared.notifyOtpDetected(
+                        code: otp.code,
+                        serviceName: otp.serviceName,
+                        messageId: messageId
+                    )
+                }
             }
         }
     }
@@ -703,6 +732,7 @@ struct RootContentView: View {
                 .frame(maxWidth: 460, minHeight: 30)
                 .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.12)))
+                .contentShape(RoundedRectangle(cornerRadius: 8))
             }
             .buttonStyle(.plain)
             .keyboardShortcut("k", modifiers: .command)
@@ -787,10 +817,14 @@ struct RootContentView: View {
                     Text(errorToast)
                         .font(.caption.weight(.medium))
                         .lineLimit(2)
-                    Button("✕") {
+                    Button {
                         controller.inboxVM.errorMessage = nil
                         controller.rulesVM.errorMessage = nil
                         controller.composeVM.errorMessage = nil
+                    } label: {
+                        Text("✕")
+                            .padding(4)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -951,11 +985,11 @@ struct RootContentView: View {
         controller.showAddAccountModal = false
 
         controller.updater.state = .available(AppcastManifest(
-            version: "1.4.3",
-            build: 9,
+            version: "1.5.1",
+            build: 10,
             releaseDate: "2026-12-07T12:00:00Z",
-            notesMarkdown: "- 修复全文档 HTML 邮件嵌套 CSS 高度锁定与滚轮死区\n- 修复跨目录分页统计、Cmd+R/Cmd+Delete 快捷键及更新器取消重试",
-            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v1.4.3/AetherMail-1.4.3-arm64.zip",
+            notesMarkdown: "- 支持 macOS 原生开机启动与静默后台常驻菜单栏\n- 智能定时收信调度：分级并发队列、低电量自适应降频与单账号防卡死超时隔离",
+            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v1.5.1/AetherMail-1.5.1-arm64.zip",
             sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             sizeBytes: 17_400_000,
             minMacos: "15.0"
@@ -1020,11 +1054,27 @@ struct MenuBarHelperView: View {
         }()
 
         VStack(alignment: .leading, spacing: 8) {
-            Text("AetherMail 后台收信助手")
-                .font(.headline)
-            Text("未读邮件：\(unreadCount) 封 · 本地索引实时就绪")
+            HStack {
+                Text("AetherMail 后台收信助手")
+                    .font(.headline)
+                Spacer()
+                if controller.launchAtLogin.isEnabled {
+                    Text("开机自启")
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.green.opacity(0.15), in: Capsule())
+                        .foregroundStyle(.green)
+                }
+            }
+            Text("未读邮件：\(unreadCount) 封 · \(scheduledStatusText)")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            if let lastSync = controller.syncScheduler.lastSyncAt {
+                Text("上次同步：\(lastSync.formatted(date: .omitted, time: .shortened))")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
 
             if let latestOtp {
                 Divider()
@@ -1040,8 +1090,19 @@ struct MenuBarHelperView: View {
                 NSApp.activate(ignoringOtherApps: true)
                 openWindow(id: "main")
             }
-            Button("同步全部邮箱") {
+            Button(controller.syncScheduler.isSyncing || controller.inboxVM.isSyncing ? "正在后台同步…" : "立即同步全部邮箱") {
                 Task { await controller.syncNow() }
+            }
+            .disabled(controller.syncScheduler.isSyncing || controller.inboxVM.isSyncing)
+
+            if controller.syncIntervalSeconds > 0 {
+                Button(controller.syncScheduler.isPaused ? "恢复定时收信" : "暂停定时收信") {
+                    controller.toggleScheduledSyncPause()
+                }
+            }
+            Button("偏好设置…") {
+                NSApp.activate(ignoringOtherApps: true)
+                NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
             }
             Button("检查更新…") {
                 NSApp.activate(ignoringOtherApps: true)
@@ -1061,6 +1122,27 @@ struct MenuBarHelperView: View {
             }
         }
         .padding(12)
-        .frame(width: 260)
+        .frame(width: 280)
+    }
+
+    private var scheduledStatusText: String {
+        if controller.syncScheduler.isSyncing || controller.inboxVM.isSyncing {
+            return "正在后台同步…"
+        }
+        if !controller.syncScheduler.isNetworkAvailable {
+            return "网络离线，等待恢复"
+        }
+        if controller.syncScheduler.isPaused {
+            return "定时收信已暂停"
+        }
+        let effective = controller.syncScheduler.effectiveIntervalSeconds
+        guard effective > 0 else {
+            return "仅手动同步"
+        }
+        let mins = max(1, effective / 60)
+        if let next = controller.syncScheduler.nextSyncAt {
+            return "每 \(mins) 分钟 · 下次 \(next.formatted(date: .omitted, time: .shortened))"
+        }
+        return "每 \(mins) 分钟自动收信"
     }
 }

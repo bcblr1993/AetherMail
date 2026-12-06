@@ -44,6 +44,8 @@ struct SearchModalView: View {
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(.secondary)
+                                .padding(4)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .help("清空搜索")
@@ -216,6 +218,7 @@ private struct SearchHitRow: View {
             RoundedRectangle(cornerRadius: 10)
                 .stroke(isHighlighted ? Color.accentColor.opacity(0.35) : Color.clear, lineWidth: 1)
         )
+        .contentShape(RoundedRectangle(cornerRadius: 10))
     }
 
     private func highlightedAttributedString(_ raw: String) -> AttributedString {
@@ -502,6 +505,7 @@ struct AddAccountModalView: View {
                                     .padding(.vertical, 7)
                                     .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
                                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.10)))
+                                    .contentShape(RoundedRectangle(cornerRadius: 10))
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -535,6 +539,7 @@ struct AddAccountModalView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
                             .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.08)))
+                            .contentShape(RoundedRectangle(cornerRadius: 10))
                         }
                         .buttonStyle(.plain)
                     }
@@ -1096,8 +1101,12 @@ struct ComposeModalView: View {
                                 HStack(spacing: 5) {
                                     Image(systemName: "paperclip")
                                     Text(att.filename).font(.caption)
-                                    Button("×") {
+                                    Button {
                                         composeVM.removeAttachment(at: idx)
+                                    } label: {
+                                        Text("×")
+                                            .padding(.horizontal, 2)
+                                            .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
                                 }

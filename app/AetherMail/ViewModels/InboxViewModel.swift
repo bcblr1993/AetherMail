@@ -31,6 +31,10 @@ public final class InboxViewModel {
     private var cursorsByView: [SidebarView: PageCursor] = [:]
     private var serverViewCounts: [SidebarView: Int] = [:]
     private var serverUnreadCount: Int?
+    private var hasHandledMessagesChangedInCycle = false
+    @ObservationIgnored private lazy var fallbackScheduler = BackgroundSyncScheduler(
+        userDefaults: UserDefaults(suiteName: "com.aethermail.inbox-fallback") ?? .standard
+    )
 
     public init(coreClient: any CoreClientProtocol) {
         self.coreClient = coreClient
@@ -642,107 +646,133 @@ public final class InboxViewModel {
         }
     }
 
-    public func syncAllAccounts(keychainStore: any KeychainStoreProtocol, fullSync: Bool = false) async {
+    public func syncAllAccounts(
+        keychainStore: any KeychainStoreProtocol,
+        fullSync: Bool = false,
+        manual: Bool = true,
+        scheduler: BackgroundSyncScheduler? = nil
+    ) async {
         guard !isSyncing else { return }
         isSyncing = true
         defer { isSyncing = false }
 
-        var syncedCount = 0
-        var lastError: String?
-        for acc in accounts where acc.syncEnabled {
-            let creds: CredentialPayload?
-            if acc.authKind == .oauth2Pkce, let tokens = try? keychainStore.loadOAuthTokens(accountId: acc.id) {
-                creds = .oauth2(
-                    accessToken: tokens.accessToken,
-                    refreshToken: tokens.refreshToken,
-                    expiresAt: tokens.expiresAt,
-                    scope: tokens.scope
-                )
-            } else if let pwd = try? keychainStore.loadPassword(accountId: acc.id) {
-                creds = .password(username: acc.email, secret: pwd)
-            } else {
-                creds = nil
-            }
-            guard let creds else {
-                lastError = "账号 \(acc.email) 缺少钥匙串凭据，请重新接入"
-                continue
-            }
-            do {
+        let activeScheduler = scheduler ?? fallbackScheduler
+        let report = await activeScheduler.runSyncCycle(
+            accounts: accounts,
+            credentialsProvider: { acc in
+                if acc.authKind == .oauth2Pkce, let tokens = try? keychainStore.loadOAuthTokens(accountId: acc.id) {
+                    return .oauth2(
+                        accessToken: tokens.accessToken,
+                        refreshToken: tokens.refreshToken,
+                        expiresAt: tokens.expiresAt,
+                        scope: tokens.scope
+                    )
+                } else if let pwd = try? keychainStore.loadPassword(accountId: acc.id) {
+                    return .password(username: acc.email, secret: pwd)
+                }
+                return nil
+            },
+            syncAction: { [coreClient] acc, creds in
                 try await coreClient.syncAccount(accountId: acc.id, credentials: creds, fullSync: fullSync)
-                syncedCount += 1
-            } catch {
-                lastError = "\(acc.email) 同步失败：\(FriendlyErrorTranslator.translate(error, provider: acc.provider).summary)"
+            },
+            manual: manual
+        )
+
+        if manual {
+            await loadInitial(preservingError: report.lastErrorMessage != nil)
+            errorMessage = report.lastErrorMessage
+            if report.syncedCount > 0 {
+                toastMessage = "已完成 \(report.syncedCount) 个邮箱同步"
             }
-        }
-        await loadInitial(preservingError: lastError != nil)
-        if let lastError {
-            errorMessage = lastError
-        } else {
-            errorMessage = nil
-        }
-        if syncedCount > 0 {
-            toastMessage = "已完成 \(syncedCount) 个邮箱同步"
+        } else if let err = report.lastErrorMessage, report.syncedCount == 0 && !report.failedAccounts.isEmpty {
+            errorMessage = err
         }
     }
 
     public func handleCoreEvent(_ event: CoreEvent) async {
-        switch event {
-        case .messagesChanged:
-            do {
-                let fetchLimit = UInt32(max(200, messages.count))
-                let page = try await coreClient.listMessages(queryForView(selectedView, limit: fetchLimit))
-                await refreshFolders(for: accounts)
-                mergeMessages(page.items, replaceAll: selectedView == .unified || selectedView == .rules)
-                if messages.count <= Int(fetchLimit) {
-                    cursorsByView[selectedView] = page.nextCursor
-                    self.nextCursor = page.nextCursor
-                }
-                let loadedExtractions = try await coreClient.listExtractions(accountId: nil, kind: nil, limit: 1000, offset: 0)
-                var nextExts: [String: ExtractionResult] = [:]
-                for ext in loadedExtractions {
-                    nextExts[ext.messageId] = ext
-                }
-                self.extractionsByMessageId = nextExts
-                self.storageStats = try? await coreClient.getStorageStats()
-                await refreshAuxiliaryViewCounts()
-            } catch {
-                errorMessage = FriendlyErrorTranslator.translate(error).summary
-            }
+        await handleCoreEventBatch([event])
+    }
 
-        case let .extractionDetected(messageId, extraction):
-            extractionsByMessageId[messageId] = extraction
-            if let idx = messages.firstIndex(where: { $0.id == messageId }) {
-                switch extraction.kind {
-                case .otp: messages[idx].category = .otp
-                case .bill: messages[idx].category = .bill
-                case .logistics: messages[idx].category = .logistics
-                }
-            }
-            if selectedMessageDetail?.summary.id == messageId {
-                selectedMessageDetail?.extraction = extraction
-            }
+    public func handleCoreEventBatch(_ events: [CoreEvent]) async {
+        guard !events.isEmpty else { return }
 
-        case .syncCompleted:
+        var needsMessagesRefresh = false
+        var sawSyncCompleted = false
+
+        for event in events {
+            switch event {
+            case .messagesChanged:
+                needsMessagesRefresh = true
+                hasHandledMessagesChangedInCycle = true
+
+            case let .extractionDetected(messageId, extraction):
+                extractionsByMessageId[messageId] = extraction
+                if let idx = messages.firstIndex(where: { $0.id == messageId }) {
+                    switch extraction.kind {
+                    case .otp: messages[idx].category = .otp
+                    case .bill: messages[idx].category = .bill
+                    case .logistics: messages[idx].category = .logistics
+                    }
+                }
+                if selectedMessageDetail?.summary.id == messageId {
+                    selectedMessageDetail?.extraction = extraction
+                }
+
+            case .syncCompleted:
+                sawSyncCompleted = true
+
+            case let .syncProgress(_, _, fetched, totalHint, phase):
+                if phase == .bodiesBackfill {
+                    backfillFetchedTotal = max(backfillFetchedTotal, Int(fetched))
+                    if let totalHint {
+                        backfillTotalHint = Int(totalHint)
+                    }
+                }
+
+            case let .syncFailed(_, error, authExpired):
+                errorMessage = authExpired ? "账号授权已过期，请重新登录：\(error)" : error
+
+            default:
+                break
+            }
+        }
+
+        if needsMessagesRefresh {
+            await performMessagesChangedRefresh()
+        } else if sawSyncCompleted && !hasHandledMessagesChangedInCycle && messages.isEmpty {
             reloadDebounceTask?.cancel()
             reloadDebounceTask = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 150_000_000)
+                try? await Task.sleep(nanoseconds: 200_000_000)
                 guard let self, !Task.isCancelled else { return }
                 await self.loadInitial(preservingError: true)
             }
+        }
 
-        case let .syncProgress(_, _, fetched, totalHint, phase):
-            if phase == .bodiesBackfill {
-                backfillFetchedTotal = max(backfillFetchedTotal, Int(fetched))
-                if let totalHint {
-                    backfillTotalHint = Int(totalHint)
-                }
+        if sawSyncCompleted {
+            hasHandledMessagesChangedInCycle = false
+        }
+    }
+
+    private func performMessagesChangedRefresh() async {
+        do {
+            let fetchLimit = UInt32(max(200, messages.count))
+            let page = try await coreClient.listMessages(queryForView(selectedView, limit: fetchLimit))
+            await refreshFolders(for: accounts)
+            mergeMessages(page.items, replaceAll: selectedView == .unified || selectedView == .rules)
+            if messages.count <= Int(fetchLimit) {
+                cursorsByView[selectedView] = page.nextCursor
+                self.nextCursor = page.nextCursor
             }
-
-        case let .syncFailed(_, error, authExpired):
-            errorMessage = authExpired ? "账号授权已过期，请重新登录：\(error)" : error
-
-        default:
-            break
+            let loadedExtractions = try await coreClient.listExtractions(accountId: nil, kind: nil, limit: 1000, offset: 0)
+            var nextExts: [String: ExtractionResult] = [:]
+            for ext in loadedExtractions {
+                nextExts[ext.messageId] = ext
+            }
+            self.extractionsByMessageId = nextExts
+            self.storageStats = try? await coreClient.getStorageStats()
+            await refreshAuxiliaryViewCounts()
+        } catch {
+            errorMessage = FriendlyErrorTranslator.translate(error).summary
         }
     }
 
