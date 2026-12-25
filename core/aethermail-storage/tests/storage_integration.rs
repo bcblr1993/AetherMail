@@ -736,8 +736,9 @@ fn st06_pending_mutations_queue_and_migration_v2() {
     let dir = TestDir::new("st06-pending-mutations");
     let storage = StorageManager::open(dir.path()).expect("open storage");
 
-    assert_eq!(storage.schema_version().expect("schema_version"), 2);
-    assert_eq!(storage.run_migrations().expect("idempotent migrations"), 2);
+    let current_v = storage.schema_version().expect("schema_version");
+    assert!(current_v >= 2);
+    assert_eq!(storage.run_migrations().expect("idempotent migrations"), current_v);
 
     let acc = make_account("acc-pend", "pend@example.com", ProviderKind::QQ);
     let inbox = make_folder("acc-pend::INBOX", "acc-pend", "INBOX", FolderRole::Inbox);
@@ -860,4 +861,90 @@ fn st07_resync_refcount_invariance_delete_folder_cleanup_and_atomic_pending() {
     storage.delete_folder("acc-rc::Sent").expect("delete_folder");
     assert!(!storage.blob_exists(&raw_h).expect("raw pruned"));
     assert!(!storage.blob_exists(&att2_h).expect("att2 pruned"));
+}
+
+#[test]
+fn st08_v3_migration_consolidates_legacy_single_colon_folders_and_deduplicates_html() {
+    let dir = TestDir::new("st08-v3-migration");
+    let storage = StorageManager::open(dir.path()).expect("open storage");
+    assert_eq!(storage.schema_version().expect("schema v3"), 3);
+
+    let acc = make_account("acc-v3", "v3@example.com", ProviderKind::Gmail);
+    storage.upsert_account(&acc).expect("upsert account");
+
+    // Simulate a pre-v3 database with both legacy `acc-v3:INBOX` (stale cursor uidnext:2958)
+    // and canonical `acc-v3::INBOX` (newer cursor uidnext:3038), plus double-stored HTML.
+    drop(storage);
+    {
+        let conn = Connection::open(dir.path().join("aethermail.db")).expect("open raw");
+        conn.execute_batch("PRAGMA foreign_keys = ON;").expect("fk");
+        conn.execute("DELETE FROM schema_migrations WHERE version = 3", [])
+            .expect("roll back migration marker to v2");
+        conn.execute(
+            "INSERT INTO folders (id, account_id, remote_id, name, role, unread_count, total_count, uid_validity, sync_cursor)
+             VALUES ('acc-v3:INBOX', 'acc-v3', 'INBOX', 'INBOX', 'inbox', 1, 2, NULL, 'uidnext:2958')",
+            [],
+        )
+        .expect("insert legacy inbox");
+        conn.execute(
+            "INSERT INTO folders (id, account_id, remote_id, name, role, unread_count, total_count, uid_validity, sync_cursor)
+             VALUES ('acc-v3::INBOX', 'acc-v3', 'INBOX', 'INBOX', 'inbox', 1, 1, 42, 'uidnext:3038')",
+            [],
+        )
+        .expect("insert canonical inbox");
+
+        // Insert a unique old message in legacy inbox, a colliding duplicate remote_id in legacy inbox,
+        // and the canonical message in canonical inbox with both html_body and sanitized_html_body populated.
+        for (id, folder_id, remote_id, is_read) in [
+            ("acc-v3::2900", "acc-v3:INBOX", "2900", 0),
+            ("acc-v3::dup3000", "acc-v3:INBOX", "3000", 0),
+            ("acc-v3::3000", "acc-v3::INBOX", "3000", 1),
+        ] {
+            conn.execute(
+                "INSERT INTO messages (
+                    id, account_id, folder_id, remote_id, subject, from_address, to_json, cc_json,
+                    bcc_json, reply_to_json, snippet, received_at_ms, is_read, is_starred,
+                    has_attachments, category, labels_json, tracking_pixels_stripped,
+                    html_body, sanitized_html_body, raw_blake3_hash, headers_json
+                ) VALUES (
+                    ?1, 'acc-v3', ?2, ?3, 'Subj', 'a@b.com', '[]', '[]',
+                    '[]', '[]', 'snip', 1700000000000, ?4, 0,
+                    0, 'normal', '[]', 0,
+                    '<p>Hello HTML</p>', '<p>Hello HTML</p>', 'hash0', '[]'
+                )",
+                rusqlite::params![id, folder_id, remote_id, is_read],
+            )
+            .expect("insert message");
+        }
+    }
+
+    // Reopening runs V3 migration automatically.
+    let migrated = StorageManager::open(dir.path()).expect("reopen with v3 migration");
+    assert_eq!(migrated.schema_version().expect("v3"), 3);
+
+    let folders = migrated.list_folders("acc-v3").expect("list folders");
+    assert_eq!(folders.len(), 1, "legacy single-colon folder must be merged away");
+    assert_eq!(folders[0].id, "acc-v3::INBOX");
+    assert_eq!(folders[0].sync_cursor.as_deref(), Some("uidnext:3038"));
+    assert_eq!(folders[0].uid_validity, Some(42));
+    assert_eq!(folders[0].total_count, 2);
+    assert_eq!(folders[0].unread_count, 1);
+
+    // Unique legacy message preserved; colliding duplicate removed; HTML still returned intact.
+    let unique_msg = migrated.get_message("acc-v3::2900").expect("unique legacy msg preserved");
+    assert_eq!(unique_msg.summary.folder_id, "acc-v3::INBOX");
+    assert_eq!(unique_msg.sanitized_html_body.as_deref(), Some("<p>Hello HTML</p>"));
+    assert_eq!(unique_msg.html_body.as_deref(), Some("<p>Hello HTML</p>"));
+    assert!(migrated.get_message("acc-v3::dup3000").is_err(), "duplicate remote_id should be removed");
+
+    // Verify html_body column was deduplicated to NULL on disk.
+    let conn = Connection::open(migrated.db_path()).expect("raw verify");
+    let non_null_both: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE html_body IS NOT NULL AND sanitized_html_body IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count double html");
+    assert_eq!(non_null_both, 0, "messages must not store both html_body and sanitized_html_body");
 }

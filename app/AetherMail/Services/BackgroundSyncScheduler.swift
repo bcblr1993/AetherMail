@@ -156,7 +156,7 @@ public final class BackgroundSyncScheduler {
         timer?.cancel()
         timer = nil
 
-        guard let onTick else {
+        guard onTick != nil else {
             nextSyncAt = nil
             return
         }
@@ -387,8 +387,10 @@ public final class BackgroundSyncScheduler {
 
         if failedAccounts.isEmpty {
             lastSyncSummary = "已同步 \(syncedCount) 个邮箱"
+            AppLogger.sync.info("Sync cycle completed: synced=\(syncedCount, privacy: .public) skipped=\(skippedCount, privacy: .public) manual=\(manual, privacy: .public)")
         } else {
             lastSyncSummary = lastError ?? "\(failedAccounts.count) 个邮箱同步受限"
+            AppLogger.sync.warning("Sync cycle partial/failed: synced=\(syncedCount, privacy: .public) failed=\(failedAccounts.count, privacy: .public) skipped=\(skippedCount, privacy: .public) manual=\(manual, privacy: .public)")
         }
 
         return SyncCycleReport(

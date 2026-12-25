@@ -114,8 +114,10 @@ public final class AppController {
             }
         }
 
+        AppLogger.lifecycle.info("AppController bootstrap started (demo=\(self.isDemoMode, privacy: .public))")
         await inboxVM.loadInitial(preservingError: inboxVM.errorMessage != nil)
         await rulesVM.loadRules()
+        AppLogger.lifecycle.info("Initial load completed: accounts=\(self.inboxVM.accounts.count, privacy: .public) messages=\(self.inboxVM.messages.count, privacy: .public)")
         hasCompletedInitialSync = !inboxVM.messages.isEmpty
         NotificationService.shared.updateDockBadge(unreadCount: inboxVM.unreadTotalCount)
         startEventLoop()
@@ -517,7 +519,7 @@ struct RootContentView: View {
         ZStack {
             VStack(spacing: 0) {
                 topUnifiedToolbar
-                Divider()
+                HairlineDivider()
 
                 HSplitView {
                     SidebarPaneView(
@@ -543,7 +545,7 @@ struct RootContentView: View {
                         onToggleBackfillPause: { controller.toggleBackfillPause() },
                         onTriggerBackfill: { controller.startBackgroundBackfillLoop(forceRestart: true) }
                     )
-                    .frame(minWidth: 210, idealWidth: 235, maxWidth: 280)
+                    .frame(minWidth: 196, idealWidth: 216, maxWidth: 260)
 
                     if controller.inboxVM.selectedView == .rules {
                         RulesWorkspaceView(rulesVM: controller.rulesVM) {
@@ -578,7 +580,7 @@ struct RootContentView: View {
                                 }
                             }
                         )
-                        .frame(minWidth: 300, idealWidth: 350, maxWidth: 440)
+                        .frame(minWidth: 290, idealWidth: 335, maxWidth: 420)
 
                         ReadingPaneView(
                             inboxVM: controller.inboxVM,
@@ -612,10 +614,7 @@ struct RootContentView: View {
             }
 
             if controller.showAddAccountModal {
-                ZStack {
-                    Color.black.opacity(0.45)
-                        .ignoresSafeArea()
-                        .onTapGesture { controller.showAddAccountModal = false }
+                ModalBackdrop(onDismiss: { controller.showAddAccountModal = false }) {
                     AddAccountModalView(
                         isPresented: $controller.showAddAccountModal,
                         coreClient: controller.coreClient,
@@ -636,36 +635,21 @@ struct RootContentView: View {
                             }
                         }
                     )
-                    .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 16))
-                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.primary.opacity(0.14)))
-                    .shadow(radius: 28)
                 }
             }
 
             if controller.composeVM.isPresented {
-                ZStack {
-                    Color.black.opacity(0.45)
-                        .ignoresSafeArea()
-                        .onTapGesture { controller.composeVM.closeAndPreserveDraftIfNeeded() }
+                ModalBackdrop(onDismiss: { controller.composeVM.closeAndPreserveDraftIfNeeded() }) {
                     ComposeModalView(
                         composeVM: controller.composeVM,
                         keychainStore: controller.keychainStore
                     )
-                    .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 16))
-                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.primary.opacity(0.14)))
-                    .shadow(radius: 28)
                 }
             }
 
             if controller.updater.isPresented {
-                ZStack {
-                    Color.black.opacity(0.45)
-                        .ignoresSafeArea()
-                        .onTapGesture { controller.updater.isPresented = false }
+                ModalBackdrop(onDismiss: { controller.updater.isPresented = false }) {
                     UpdateModalView(updater: controller.updater)
-                        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 16))
-                        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.primary.opacity(0.14)))
-                        .shadow(radius: 28)
                 }
             }
 
@@ -688,87 +672,95 @@ struct RootContentView: View {
 
     private var topUnifiedToolbar: some View {
         HStack(spacing: 12) {
-            HStack(spacing: 8) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 7)
-                        .fill(Color.accentColor)
-                        .frame(width: 24, height: 24)
-                    Text("A")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.white)
-                }
-                Text("AetherMail")
-                    .font(.headline)
-                if controller.isDemoMode {
-                    Text("演示模式")
-                        .font(.caption2.weight(.medium))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.accentColor.opacity(0.14), in: Capsule())
-                        .foregroundStyle(Color.accentColor)
-                }
+            if controller.isDemoMode {
+                Text("演示")
+                    .font(.caption2.weight(.medium))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(AetherPalette.subtleSurface, in: Capsule())
+                    .foregroundStyle(.secondary)
             }
 
-            Spacer()
+            Spacer(minLength: 8)
 
             Button {
                 controller.searchVM.open()
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
-                        .foregroundStyle(.secondary)
-                    Text("极速搜索本地邮件（如：发票、验证码、from:招商银行、顺丰）…")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.tertiary)
+                    Text("搜索邮件…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     Spacer()
                     Text("⌘K")
                         .font(.caption2.monospaced())
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 4))
+                        .foregroundStyle(.tertiary)
                 }
-                .padding(.horizontal, 10)
-                .frame(maxWidth: 460, minHeight: 30)
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.12)))
-                .contentShape(RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal, 11)
+                .frame(maxWidth: 340, minHeight: 28)
+                .background(AetherPalette.subtleSurface, in: RoundedRectangle(cornerRadius: AetherRadius.sm, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: AetherRadius.sm, style: .continuous)
+                        .stroke(AetherPalette.hairline, lineWidth: 0.5)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: AetherRadius.sm, style: .continuous))
             }
             .buttonStyle(.plain)
             .keyboardShortcut("k", modifiers: .command)
 
-            Spacer()
+            Spacer(minLength: 8)
 
             HStack(spacing: 8) {
-                Button {
-                    Task { await controller.updater.checkForUpdates(userInitiated: true) }
-                } label: {
-                    HStack(spacing: 5) {
-                        if hasUpdateAvailable {
-                            Circle().fill(.orange).frame(width: 7, height: 7)
-                        } else {
-                            Image(systemName: "arrow.down.circle")
+                if hasUpdateAvailable {
+                    Button {
+                        controller.updater.isPresented = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            Circle().fill(.orange).frame(width: 6, height: 6)
+                            Text("新版本")
+                                .font(.caption.weight(.medium))
                         }
-                        Text(hasUpdateAvailable ? "发现新版本" : "检查更新")
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.orange.opacity(0.12), in: Capsule())
                     }
+                    .buttonStyle(.plain)
+                    .help("发现新版本，点击查看更新")
                 }
-                .buttonStyle(.bordered)
-                .help("检查在线更新 (v\(controller.updater.currentVersion))")
 
                 Button {
                     Task { await controller.syncNow() }
                 } label: {
-                    HStack(spacing: 5) {
+                    Group {
                         if controller.inboxVM.isSyncing {
                             ProgressView().controlSize(.small)
                         } else {
-                            Circle().fill(.green).frame(width: 7, height: 7)
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 13))
+                                .foregroundStyle(.secondary)
                         }
-                        Text(controller.isDemoMode ? "模拟主动收信" : "同步邮件")
                     }
+                    .frame(width: 28, height: 26)
+                    .contentShape(RoundedRectangle(cornerRadius: AetherRadius.xs, style: .continuous))
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.plain)
                 .disabled(controller.inboxVM.isSyncing)
+                .help(controller.isDemoMode ? "模拟收取新邮件" : "同步全部邮箱 (⌥⌘R)")
+
+                Button {
+                    NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 26)
+                        .contentShape(RoundedRectangle(cornerRadius: AetherRadius.xs, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help("偏好设置 (⌘,)")
 
                 Button {
                     Task {
@@ -776,13 +768,15 @@ struct RootContentView: View {
                     }
                 } label: {
                     Label("写邮件", systemImage: "square.and.pencil")
+                        .font(.callout.weight(.medium))
                 }
                 .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
                 .keyboardShortcut("n", modifiers: .command)
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 9)
+        .padding(.vertical, 8)
         .background(.ultraThinMaterial)
     }
 
@@ -985,11 +979,11 @@ struct RootContentView: View {
         controller.showAddAccountModal = false
 
         controller.updater.state = .available(AppcastManifest(
-            version: "1.5.1",
-            build: 10,
-            releaseDate: "2026-12-07T12:00:00Z",
-            notesMarkdown: "- 支持 macOS 原生开机启动与静默后台常驻菜单栏\n- 智能定时收信调度：分级并发队列、低电量自适应降频与单账号防卡死超时隔离",
-            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v1.5.1/AetherMail-1.5.1-arm64.zip",
+            version: "1.6.1",
+            build: 11,
+            releaseDate: "2026-12-26T12:00:00Z",
+            notesMarkdown: "- 极简重构三栏布局：移除侧栏技术遥测噪声、精简顶栏与阅读工具栏、无框沉浸阅读体验\n- 修复历史单冒号文件夹重复增量同步死循环、IMAP IDLE 假死套接字泄漏与 SQLite 重复 HTML 膨胀",
+            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v1.6.1/AetherMail-1.6.1-arm64.zip",
             sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             sizeBytes: 17_400_000,
             minMacos: "15.0"

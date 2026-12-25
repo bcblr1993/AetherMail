@@ -255,10 +255,19 @@ fn parse_minor_units(normalized_decimal: &str) -> Option<i64> {
 }
 
 fn try_extract_bill(message: &MessageDetail, text: &str) -> Option<BillExtraction> {
-    static BILL_KW_RE: OnceLock<Regex> = OnceLock::new();
-    let has_bill_kw = BILL_KW_RE
+    static STRONG_BILL_KW_RE: OnceLock<Regex> = OnceLock::new();
+    static SOFT_BILL_KW_RE: OnceLock<Regex> = OnceLock::new();
+    static PROMO_NOISE_RE: OnceLock<Regex> = OnceLock::new();
+
+    let has_strong_bill_kw = STRONG_BILL_KW_RE
         .get_or_init(|| {
-            Regex::new(r"(?i)(?:账单|电子发票|发票|应还|支付凭证|支付金额|消费|收据|invoice|billing|statement|receipt|total\s+due|amount\s+due|total\s+billed)")
+            Regex::new(r"(?i)(?:电子账单|信用卡账单|月度.*?账单|消费账单|电子发票|增值税.*?发票|应还|本期应还|支付凭证|支付金额|付款成功|实付|订单金额|开票金额|invoice\s*#|total\s+due|amount\s+due|total\s+billed|receipt\s+from|billing\s+period)")
+                .unwrap()
+        })
+        .is_match(text);
+    let has_soft_bill_kw = SOFT_BILL_KW_RE
+        .get_or_init(|| {
+            Regex::new(r"(?i)(?:账单|发票|收据|invoice|billing|statement|receipt)")
                 .unwrap()
         })
         .is_match(text);
@@ -268,7 +277,19 @@ fn try_extract_bill(message: &MessageDetail, text: &str) -> Option<BillExtractio
             && (lower.contains("invoice") || a.filename.contains("发票") || a.filename.contains("账单"))
     });
 
-    if !has_bill_kw && !has_invoice_pdf {
+    if !has_strong_bill_kw && !has_soft_bill_kw && !has_invoice_pdf {
+        return None;
+    }
+
+    // Reject marketing / credit-limit / coupon emails that only mention a soft keyword without
+    // an invoice PDF or explicit payment/billing-due phrasing.
+    let is_promo_noise = PROMO_NOISE_RE
+        .get_or_init(|| {
+            Regex::new(r"(?i)(?:最高可借|授信额度|可借额度|信用额度|立减|满\d+减|优惠券|抵用券|现金红包|抽奖|赢取|免费领|限时特惠|promo\s+code|coupon|up\s+to\s+[\$¥€])")
+                .unwrap()
+        })
+        .is_match(text);
+    if is_promo_noise && !has_invoice_pdf && !has_strong_bill_kw {
         return None;
     }
 
@@ -282,13 +303,44 @@ fn try_extract_bill(message: &MessageDetail, text: &str) -> Option<BillExtractio
         Regex::new(r"([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)\s*元")
             .unwrap()
     });
-    let (symbol, raw_num) = if let Some(caps) = amount_re.captures(text) {
-        (caps[1].to_string(), caps[2].replace(',', ""))
-    } else if let Some(caps) = yuan_re.captures(text) {
-        ("CNY".to_string(), caps[1].replace(',', ""))
-    } else {
-        return None;
-    };
+    static SKIP_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
+    let skip_prefix_re = SKIP_PREFIX_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:最高|额度|满|立减|优惠|红包|奖池|奖金|赠送|up\s+to|save|off)\s*$")
+            .unwrap()
+    });
+
+    let mut picked: Option<(String, String)> = None;
+    for caps in amount_re.captures_iter(text) {
+        let Some(m0) = caps.get(0) else { continue };
+        let prefix_start = m0.start().saturating_sub(24);
+        let mut safe_start = prefix_start;
+        while safe_start < m0.start() && !text.is_char_boundary(safe_start) {
+            safe_start += 1;
+        }
+        let prefix = &text[safe_start..m0.start()];
+        if skip_prefix_re.is_match(prefix) {
+            continue;
+        }
+        picked = Some((caps[1].to_string(), caps[2].replace(',', "")));
+        break;
+    }
+    if picked.is_none() {
+        for caps in yuan_re.captures_iter(text) {
+            let Some(m0) = caps.get(0) else { continue };
+            let prefix_start = m0.start().saturating_sub(24);
+            let mut safe_start = prefix_start;
+            while safe_start < m0.start() && !text.is_char_boundary(safe_start) {
+                safe_start += 1;
+            }
+            let prefix = &text[safe_start..m0.start()];
+            if skip_prefix_re.is_match(prefix) {
+                continue;
+            }
+            picked = Some(("CNY".to_string(), caps[1].replace(',', "")));
+            break;
+        }
+    }
+    let (symbol, raw_num) = picked?;
     let formatted_amount = if raw_num.contains('.') {
         let mut p = raw_num.split('.');
         let i = p.next().unwrap_or("0");

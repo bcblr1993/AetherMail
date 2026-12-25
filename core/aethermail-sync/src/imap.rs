@@ -571,7 +571,7 @@ async fn login_and_handshake(
     if needs_imap_id {
         let _ = session
             .command(
-                "ID (\"name\" \"AetherMail\" \"version\" \"1.4.2\" \"vendor\" \"AetherMail\" \"support-email\" \"support@aethermail.local\")",
+                "ID (\"name\" \"AetherMail\" \"version\" \"1.6.0\" \"vendor\" \"AetherMail\" \"support-email\" \"support@aethermail.local\")",
             )
             .await?;
     }
@@ -1102,7 +1102,7 @@ pub async fn watch_imap_idle(
     event_tx: mpsc::UnboundedSender<CoreEvent>,
     shutdown: watch::Receiver<bool>,
 ) -> CoreResult<()> {
-    watch_imap_idle_with_keepalive(account, credentials, folder, event_tx, shutdown, 1200).await
+    watch_imap_idle_with_keepalive(account, credentials, folder, event_tx, shutdown, 240).await
 }
 
 pub async fn watch_imap_idle_with_keepalive(
@@ -1113,11 +1113,41 @@ pub async fn watch_imap_idle_with_keepalive(
     mut shutdown: watch::Receiver<bool>,
     keepalive_secs: u64,
 ) -> CoreResult<()> {
+    if *shutdown.borrow() {
+        return Ok(());
+    }
     let endpoint = imap_endpoint(account)?;
-    let mut session = ImapSession::connect(&endpoint).await?;
-    login_and_handshake(&mut session, account, credentials).await?;
+    let mut session = tokio::select! {
+        _ = shutdown.changed() => {
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+            ImapSession::connect(&endpoint).await?
+        }
+        res = ImapSession::connect(&endpoint) => res?,
+    };
+    tokio::select! {
+        _ = shutdown.changed() => {
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+            login_and_handshake(&mut session, account, credentials).await?;
+        }
+        res = login_and_handshake(&mut session, account, credentials) => {
+            res?;
+        }
+    }
     let escaped_folder = folder.replace('\\', "\\\\").replace('"', "\\\"");
-    let sel_resp = session.command(&format!("SELECT \"{escaped_folder}\"")).await?;
+    let select_cmd = format!("SELECT \"{escaped_folder}\"");
+    let sel_resp = tokio::select! {
+        _ = shutdown.changed() => {
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+            session.command(&select_cmd).await?
+        }
+        res = session.command(&select_cmd) => res?,
+    };
     if !sel_resp.tagged_ok {
         return Err(CoreError::Sync(format!(
             "IMAP IDLE SELECT `{folder}` failed: {}",
@@ -1230,7 +1260,10 @@ pub async fn watch_imap_idle_with_keepalive(
         }
     }
 
-    let _ = session.command("LOGOUT").await;
+    if !connection_lost {
+        let _ = tokio::time::timeout(Duration::from_secs(3), session.command("LOGOUT")).await;
+    }
+    drop(session);
     if connection_lost && !*shutdown.borrow() {
         return Err(CoreError::Sync("IMAP IDLE connection closed by remote".into()));
     }

@@ -14,6 +14,7 @@ final class InboxViewModelTests: XCTestCase {
         XCTAssertEqual(vm.unifiedCount, 4)
         XCTAssertEqual(vm.starredCount, 2)
         XCTAssertEqual(vm.otpCount, 1)
+        XCTAssertEqual(vm.billCount, 1)
         XCTAssertEqual(vm.inTransitLogisticsCount, 1)
         XCTAssertEqual(vm.filteredMessages.count, 4)
     }

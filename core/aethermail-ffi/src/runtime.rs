@@ -1138,8 +1138,18 @@ impl CoreRuntimeInner {
         let existing_folders = self.storage.list_folders(account_id)?;
         let inbox_folder = existing_folders
             .iter()
-            .find(|f| f.role == FolderRole::Inbox && f.sync_cursor.is_some())
-            .or_else(|| existing_folders.iter().find(|f| f.role == FolderRole::Inbox));
+            .filter(|f| f.role == FolderRole::Inbox)
+            .max_by_key(|f| {
+                let is_canonical = f.id.contains("::") as u8;
+                let uidnext = f
+                    .sync_cursor
+                    .as_deref()
+                    .and_then(|c| c.strip_prefix("uidnext:"))
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let has_cursor = f.sync_cursor.is_some() as u8;
+                (has_cursor, uidnext, is_canonical)
+            });
         let cursor = if full_sync {
             None
         } else {

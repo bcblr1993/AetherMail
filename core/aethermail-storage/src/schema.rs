@@ -1,7 +1,7 @@
 use aethermail_types::{CoreError, CoreResult};
 use rusqlite::{Connection, OptionalExtension};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS accounts (
@@ -224,7 +224,8 @@ pub fn run_migrations(conn: &Connection) -> CoreResult<u32> {
     };
 
     apply_step(1, MIGRATION_V1)?;
-    apply_step(CURRENT_SCHEMA_VERSION, MIGRATION_V2)?;
+    apply_step(2, MIGRATION_V2)?;
+    apply_v3_migration(conn)?;
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_blobs_zero_ref ON blobs(ref_count) WHERE ref_count <= 0;
          CREATE INDEX IF NOT EXISTS idx_messages_folder_uid ON messages(folder_id, uid);",
@@ -232,6 +233,152 @@ pub fn run_migrations(conn: &Connection) -> CoreResult<u32> {
     .map_err(map_sqlite_err)?;
 
     current_schema_version(conn)
+}
+
+fn parse_uidnext(cursor: Option<&str>) -> Option<u64> {
+    cursor
+        .and_then(|c| c.strip_prefix("uidnext:"))
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn pick_newer_cursor(canonical: Option<String>, legacy: Option<String>) -> Option<String> {
+    match (parse_uidnext(canonical.as_deref()), parse_uidnext(legacy.as_deref())) {
+        (Some(c), Some(l)) => Some(format!("uidnext:{}", c.max(l))),
+        (Some(_), None) => canonical,
+        (None, Some(_)) => legacy,
+        (None, None) => canonical.or(legacy),
+    }
+}
+
+/// V3 migration:
+/// 1. Consolidates legacy single-colon folders (`<account_id>:<remote_id>`) into canonical
+///    double-colon folders (`<account_id>::<remote_id>`) so stale legacy cursors cannot cause
+///    infinite incremental re-syncs or duplicate INBOX counts.
+/// 2. Deduplicates double-stored uncompressed HTML (`html_body` + `sanitized_html_body`).
+fn apply_v3_migration(conn: &Connection) -> CoreResult<()> {
+    let already_applied: Option<u32> = conn
+        .query_row(
+            "SELECT version FROM schema_migrations WHERE version = ?1",
+            [CURRENT_SCHEMA_VERSION],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_sqlite_err)?;
+
+    if already_applied.is_some() {
+        return Ok(());
+    }
+
+    let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
+
+    let legacy_folders: Vec<(String, String, String, String, String, Option<i64>, Option<String>)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, account_id, remote_id, name, role, uid_validity, sync_cursor
+                 FROM folders
+                 WHERE id = account_id || ':' || remote_id
+                   AND instr(id, '::') = 0",
+            )
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            })
+            .map_err(map_sqlite_err)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(map_sqlite_err)?
+    };
+
+    let mut touched_folder_ids: Vec<String> = Vec::new();
+    for (legacy_id, account_id, remote_id, name, role, legacy_uv, legacy_cursor) in legacy_folders {
+        let canonical_id = format!("{account_id}::{remote_id}");
+        let existing_canonical: Option<(Option<i64>, Option<String>)> = tx
+            .query_row(
+                "SELECT uid_validity, sync_cursor FROM folders WHERE id = ?1",
+                [&canonical_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?;
+
+        if let Some((canon_uv, canon_cursor)) = existing_canonical {
+            let merged_uv = canon_uv.or(legacy_uv);
+            let merged_cursor = pick_newer_cursor(canon_cursor, legacy_cursor);
+            tx.execute(
+                "UPDATE folders SET uid_validity = ?2, sync_cursor = ?3 WHERE id = ?1",
+                rusqlite::params![canonical_id, merged_uv, merged_cursor],
+            )
+            .map_err(map_sqlite_err)?;
+
+            // Move unique messages from legacy folder into canonical folder without creating remote_id duplicates.
+            tx.execute(
+                "UPDATE messages
+                 SET folder_id = ?1
+                 WHERE folder_id = ?2
+                   AND remote_id NOT IN (SELECT remote_id FROM messages WHERE folder_id = ?1)",
+                rusqlite::params![canonical_id, legacy_id],
+            )
+            .map_err(map_sqlite_err)?;
+
+            tx.execute("DELETE FROM folders WHERE id = ?1", [&legacy_id])
+                .map_err(map_sqlite_err)?;
+        } else {
+            tx.execute(
+                "INSERT INTO folders (id, account_id, remote_id, name, role, unread_count, total_count, uid_validity, sync_cursor)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6, ?7)",
+                rusqlite::params![canonical_id, account_id, remote_id, name, role, legacy_uv, legacy_cursor],
+            )
+            .map_err(map_sqlite_err)?;
+
+            tx.execute(
+                "UPDATE messages SET folder_id = ?1 WHERE folder_id = ?2",
+                rusqlite::params![canonical_id, legacy_id],
+            )
+            .map_err(map_sqlite_err)?;
+
+            tx.execute("DELETE FROM folders WHERE id = ?1", [&legacy_id])
+                .map_err(map_sqlite_err)?;
+        }
+
+        touched_folder_ids.push(canonical_id);
+    }
+
+    for fid in &touched_folder_ids {
+        tx.execute(
+            "UPDATE folders
+             SET total_count = (SELECT COUNT(*) FROM messages WHERE folder_id = ?1),
+                 unread_count = (SELECT COUNT(*) FROM messages WHERE folder_id = ?1 AND is_read = 0)
+             WHERE id = ?1",
+            [fid],
+        )
+        .map_err(map_sqlite_err)?;
+    }
+
+    // Eliminate duplicate uncompressed HTML storage when sanitized_html_body already exists.
+    tx.execute(
+        "UPDATE messages
+         SET html_body = NULL
+         WHERE sanitized_html_body IS NOT NULL AND html_body IS NOT NULL",
+        [],
+    )
+    .map_err(map_sqlite_err)?;
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    tx.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (3, ?1)",
+        rusqlite::params![now_ms],
+    )
+    .map_err(map_sqlite_err)?;
+    tx.commit().map_err(map_sqlite_err)?;
+    Ok(())
 }
 
 /// Reads the highest applied schema version from `schema_migrations`.

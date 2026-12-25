@@ -604,6 +604,12 @@ impl StorageManager {
                     let headers_json = to_json_string(&msg.headers)?;
                     let category = serialize_enum(&s.category)?;
 
+                    let (stored_html_body, stored_sanitized_html_body) =
+                        match (msg.html_body.as_deref(), msg.sanitized_html_body.as_deref()) {
+                            (Some(_), Some(sanitized)) => (None, Some(sanitized)),
+                            (html, sanitized) => (html, sanitized),
+                        };
+
                     upsert_msg_stmt
                         .execute(params![
                             s.id,
@@ -630,8 +636,8 @@ impl StorageManager {
                             effective_labels_json,
                             s.tracking_pixels_stripped,
                             msg.text_body,
-                            msg.html_body,
-                            msg.sanitized_html_body,
+                            stored_html_body,
+                            stored_sanitized_html_body,
                             msg.raw_blake3_hash,
                             headers_json,
                         ])
@@ -1370,13 +1376,15 @@ impl MailStorage for StorageManager {
                 .optional()
                 .map_err(map_sqlite_err)?;
 
+            let resolved_html_body = html_body.or_else(|| sanitized_html_body.clone());
+
             Ok(MessageDetail {
                 summary,
                 cc,
                 bcc,
                 reply_to,
                 text_body,
-                html_body,
+                html_body: resolved_html_body,
                 sanitized_html_body,
                 raw_blake3_hash,
                 attachments,

@@ -457,3 +457,37 @@ fn au05_extracts_logistics_for_sf_jd_zto_yto_sto_ems_cainiao_ups_fedex() {
         }
     }
 }
+
+#[test]
+fn au09_bill_extractor_rejects_credit_limit_and_promo_noise_but_keeps_real_due_amount() {
+    let processor = MailAutoProcessor::new();
+
+    // Pure marketing/credit-limit email mentioning "账单" softly should NOT be extracted as a bill.
+    let promo = make_message(
+        "恭喜获得最高额度 ¥50,000 现金分期优惠券",
+        Some("信用卡活动中心"),
+        "promo@bank.example",
+        "专属福利！最高可借 ¥50,000，限时特惠满1000减100，账单分期享立减红包。",
+        vec![],
+    );
+    assert!(
+        !matches!(processor.extract(&promo).map(|e| e.kind), Some(ExtractionKind::Bill)),
+        "credit-limit promo email should not trigger false positive bill extraction"
+    );
+
+    // Real statement mentioning credit limit FIRST, then actual amount due should pick the due amount.
+    let real_with_limit = make_message(
+        "招商银行信用卡电子账单",
+        Some("招商银行信用卡"),
+        "cc@cmbchina.com",
+        "尊敬的客户，您的信用额度 ¥50,000.00，本期应还 ¥1,234.50，最后还款日 2026-12-25。",
+        vec![],
+    );
+    match processor.extract(&real_with_limit).expect("real statement").data {
+        ExtractionData::Bill(b) => {
+            assert_eq!(b.amount, "1234.50");
+            assert_eq!(b.currency, "CNY");
+        }
+        other => panic!("expected Bill with real due amount, got {other:?}"),
+    }
+}

@@ -142,6 +142,12 @@ public final class InboxViewModel {
         }
         return messages.filter { $0.category == .otp && !isExcludedFromUnified($0) }.count
     }
+    public var billCount: Int {
+        if let count = serverViewCounts[.bill], nextCursor != nil || messages.count >= 200 {
+            return count
+        }
+        return messages.filter { $0.category == .bill && !isExcludedFromUnified($0) }.count
+    }
     public var inTransitLogisticsCount: Int {
         if let count = serverViewCounts[.logistics], nextCursor != nil || messages.count >= 200 {
             return count
@@ -249,6 +255,7 @@ public final class InboxViewModel {
             (.archive, ListMessagesQuery(folderRole: .archive, limit: 1)),
             (.trash, ListMessagesQuery(folderRole: .trash, limit: 1)),
             (.otp, ListMessagesQuery(category: .otp, limit: 1)),
+            (.bill, ListMessagesQuery(category: .bill, limit: 1)),
             (.logistics, ListMessagesQuery(category: .logistics, limit: 1))
         ]
         var nextCounts: [SidebarView: Int] = [:]
@@ -303,6 +310,7 @@ public final class InboxViewModel {
                 selectedMessageDetail = nil
             }
         } catch {
+            AppLogger.ui.error("loadInitial failed: \(error.localizedDescription, privacy: .public)")
             errorMessage = FriendlyErrorTranslator.translate(error).summary
         }
     }
@@ -319,6 +327,7 @@ public final class InboxViewModel {
             self.nextCursor = page.nextCursor
             mergeMessages(page.items)
         } catch {
+            AppLogger.ui.error("loadInitial failed: \(error.localizedDescription, privacy: .public)")
             errorMessage = FriendlyErrorTranslator.translate(error).summary
         }
     }
@@ -418,6 +427,7 @@ public final class InboxViewModel {
             }
             selectedMessageDetail = merged
         } catch {
+            AppLogger.ui.error("loadInitial failed: \(error.localizedDescription, privacy: .public)")
             errorMessage = FriendlyErrorTranslator.translate(error).summary
         }
     }
@@ -642,6 +652,7 @@ public final class InboxViewModel {
             await loadInitial()
             toastMessage = "已移除邮箱账号及其本地缓存"
         } catch {
+            AppLogger.ui.error("loadInitial failed: \(error.localizedDescription, privacy: .public)")
             errorMessage = FriendlyErrorTranslator.translate(error).summary
         }
     }
@@ -772,6 +783,7 @@ public final class InboxViewModel {
             self.storageStats = try? await coreClient.getStorageStats()
             await refreshAuxiliaryViewCounts()
         } catch {
+            AppLogger.ui.error("loadInitial failed: \(error.localizedDescription, privacy: .public)")
             errorMessage = FriendlyErrorTranslator.translate(error).summary
         }
     }

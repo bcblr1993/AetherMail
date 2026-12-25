@@ -1,5 +1,7 @@
 import SwiftUI
 
+// MARK: - Clean Update Modal
+
 struct UpdateModalView: View {
     @Bindable var updater: AppUpdaterService
 
@@ -7,36 +9,38 @@ struct UpdateModalView: View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
                 HStack(spacing: 10) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 10)
-                            .fill(Color.accentColor)
-                            .frame(width: 36, height: 36)
-                        Image(systemName: "arrow.down.circle.fill")
-                            .font(.title3)
-                            .foregroundStyle(.white)
-                    }
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 24))
+                        .foregroundStyle(Color.accentColor)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("应用内在线更新")
-                            .font(.headline)
-                        Text("当前版本 v\(updater.currentVersion) (Build \(updater.currentBuild)) · Apple Silicon")
-                            .font(.caption)
+                        Text("软件更新")
+                            .font(.system(size: 15, weight: .semibold))
+                        Text("当前版本 v\(updater.currentVersion) (Build \(updater.currentBuild))")
+                            .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
                 }
                 Spacer()
-                Button("✕") { updater.isPresented = false }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                Button {
+                    updater.isPresented = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .background(AetherPalette.subtleSurface, in: Circle())
+                }
+                .buttonStyle(.plain)
             }
 
-            Divider()
+            HairlineDivider()
 
             stateBody
 
-            Divider()
+            HairlineDivider()
 
             HStack {
-                Toggle("启动时自动检查更新", isOn: $updater.autoCheckOnLaunch)
+                Toggle("启动时自动检查", isOn: $updater.autoCheckOnLaunch)
                     .toggleStyle(.checkbox)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -45,7 +49,7 @@ struct UpdateModalView: View {
             }
         }
         .padding(20)
-        .frame(width: 500)
+        .frame(width: 480)
     }
 
     @ViewBuilder
@@ -53,34 +57,30 @@ struct UpdateModalView: View {
         switch updater.state {
         case .idle:
             VStack(alignment: .leading, spacing: 6) {
-                Text("通过 GitHub Releases 在线检查并验证 SHA-256 与代码签名后自动替换升级。")
+                Text("通过 GitHub Releases 自动校验签名与 SHA-256 后安全升级。")
                     .font(.callout)
-                Text("更新源：\(updater.feedURLString)")
-                    .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
             }
 
         case .checking:
             HStack(spacing: 10) {
-                ProgressView()
-                Text("正在连接 GitHub Releases 检查最新版本…")
+                ProgressView().controlSize(.small)
+                Text("正在检查新版本…")
                     .font(.callout)
             }
             .padding(.vertical, 8)
 
         case let .upToDate(ver):
             HStack(spacing: 10) {
-                Image(systemName: "checkmark.seal.fill")
-                    .font(.title2)
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.title3)
                     .foregroundStyle(.green)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("已是最新版本（v\(ver)）")
+                    Text("已是最新版本 (v\(ver))")
                         .font(.callout.weight(.semibold))
                     if let checked = updater.lastCheckedAt {
                         Text("上次检查：\(checked.formatted(date: .omitted, time: .shortened))")
-                            .font(.caption)
+                            .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -89,31 +89,34 @@ struct UpdateModalView: View {
 
         case let .available(manifest):
             VStack(alignment: .leading, spacing: 10) {
-                HStack {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text("发现新版本 v\(manifest.version)")
-                        .font(.title3.weight(.semibold))
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(Color.accentColor)
                     if let size = manifest.sizeBytes {
                         Text(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file))
-                            .font(.caption.monospaced())
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.secondary.opacity(0.14), in: Capsule())
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
                     }
                     Spacer()
                 }
                 ScrollView {
-                    Text(manifest.notesMarkdown.isEmpty ? "包含性能优化与功能修复。" : manifest.notesMarkdown)
+                    Text(manifest.notesMarkdown.isEmpty ? "包含界面优化与稳定性修复。" : manifest.notesMarkdown)
                         .font(.caption)
+                        .lineSpacing(3)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(maxHeight: 140)
-                .padding(10)
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+                .padding(12)
+                .background(AetherPalette.subtleSurface, in: RoundedRectangle(cornerRadius: AetherRadius.md, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: AetherRadius.md, style: .continuous)
+                        .stroke(AetherPalette.hairline, lineWidth: 0.5)
+                )
 
-                Text("SHA-256：\(manifest.sha256)")
+                Text("SHA-256: \(manifest.sha256)")
                     .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.tertiary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
@@ -121,11 +124,12 @@ struct UpdateModalView: View {
         case let .downloading(progress):
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("正在在线下载更新包…")
+                    Text("正在下载更新…")
                         .font(.callout.weight(.medium))
                     Spacer()
                     Text("\(Int((progress * 100).rounded()))%")
                         .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
                 ProgressView(value: progress)
                     .progressViewStyle(.linear)
@@ -134,8 +138,8 @@ struct UpdateModalView: View {
 
         case .verifying:
             HStack(spacing: 10) {
-                ProgressView()
-                Text("正在校验 SHA-256 摘要与 Apple Developer ID 代码签名…")
+                ProgressView().controlSize(.small)
+                Text("正在校验 SHA-256 与代码签名…")
                     .font(.callout)
             }
             .padding(.vertical, 8)
@@ -144,14 +148,14 @@ struct UpdateModalView: View {
             HStack(spacing: 10) {
                 Image(systemName: "checkmark.shield.fill")
                     .foregroundStyle(.green)
-                Text("v\(manifest.version) 校验通过，准备替换应用并重启。")
+                Text("v\(manifest.version) 校验通过，准备安装并重启。")
                     .font(.callout)
             }
 
         case .installing:
             HStack(spacing: 10) {
-                ProgressView()
-                Text("正在完成更新安装并重启 AetherMail…")
+                ProgressView().controlSize(.small)
+                Text("正在安装更新并重启…")
                     .font(.callout)
             }
             .padding(.vertical, 8)
@@ -166,7 +170,7 @@ struct UpdateModalView: View {
                     .textSelection(.enabled)
             }
             .padding(10)
-            .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+            .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: AetherRadius.sm, style: .continuous))
         }
     }
 
@@ -184,14 +188,14 @@ struct UpdateModalView: View {
         case .available:
             Button("稍后") { updater.isPresented = false }
                 .buttonStyle(.bordered)
-            Button("下载并安装更新") {
+            Button("下载并安装") {
                 Task { await updater.downloadAndInstallUpdate() }
             }
             .buttonStyle(.borderedProminent)
         case .readyToInstall:
             Button("稍后") { updater.isPresented = false }
                 .buttonStyle(.bordered)
-            Button("立即安装并重启") {
+            Button("立即重启安装") {
                 Task { await updater.downloadAndInstallUpdate() }
             }
             .buttonStyle(.borderedProminent)
@@ -199,7 +203,7 @@ struct UpdateModalView: View {
             Button("关闭") { updater.isPresented = false }
                 .buttonStyle(.bordered)
             if updater.lastAvailableManifest != nil {
-                Button("重试下载") {
+                Button("重试") {
                     Task { await updater.downloadAndInstallUpdate() }
                 }
                 .buttonStyle(.bordered)
@@ -211,7 +215,7 @@ struct UpdateModalView: View {
         default:
             Button("关闭") { updater.isPresented = false }
                 .buttonStyle(.bordered)
-            Button(updater.isOperationActive ? "更新进行中…" : "立即检查更新") {
+            Button(updater.isOperationActive ? "检查中…" : "检查更新") {
                 Task { await updater.checkForUpdates(userInitiated: true) }
             }
             .buttonStyle(.borderedProminent)
@@ -219,6 +223,8 @@ struct UpdateModalView: View {
         }
     }
 }
+
+// MARK: - Native Tabbed macOS Settings
 
 struct SettingsView: View {
     @Bindable var controller: AppController
@@ -228,181 +234,20 @@ struct SettingsView: View {
     @State private var notificationsEnabled: Bool = NotificationService.shared.notificationsEnabled
 
     var body: some View {
-        Form {
-            Section("启动与后台常驻") {
-                HStack {
-                    Toggle("开机自动启动 AetherMail", isOn: Binding(
-                        get: { controller.launchAtLogin.isEnabled },
-                        set: { newValue in
-                            controller.launchAtLogin.setEnabled(newValue)
-                        }
-                    ))
-                    Spacer()
-                    Text(controller.launchAtLogin.status.descriptionText)
-                        .font(.caption2.weight(.medium))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(
-                            (controller.launchAtLogin.status == .enabled ? Color.green : Color.secondary).opacity(0.14),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(controller.launchAtLogin.status == .enabled ? .green : .secondary)
-                }
+        TabView {
+            generalTab
+                .tabItem { Label("通用", systemImage: "gearshape") }
 
-                if controller.launchAtLogin.status == .requiresApproval {
-                    HStack {
-                        Text("系统要求你在登录项中手动确认开启")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                        Spacer()
-                        Button("打开系统登录项设置") {
-                            controller.launchAtLogin.openSystemSettings()
-                        }
-                        .controlSize(.small)
-                    }
-                }
+            accountsTab
+                .tabItem { Label("账号", systemImage: "person.2") }
 
-                if let err = controller.launchAtLogin.lastErrorMessage {
-                    Text(err)
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
+            syncAndStorageTab
+                .tabItem { Label("同步与存储", systemImage: "arrow.triangle.2.circlepath") }
 
-                Toggle(isOn: Binding(
-                    get: { controller.launchAtLogin.launchSilentlyAtLogin },
-                    set: { controller.launchAtLogin.launchSilentlyAtLogin = $0 }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("开机时静默启动到菜单栏")
-                        Text("不弹出主窗口，后台低耗静默收信")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Toggle("关闭主窗口时保持后台常驻", isOn: Binding(
-                    get: { controller.launchAtLogin.keepRunningInMenuBarOnClose },
-                    set: { controller.launchAtLogin.keepRunningInMenuBarOnClose = $0 }
-                ))
-            }
-
-            Section("自动同步与定时收信") {
-                Toggle("新邮件与验证码桌面通知", isOn: $notificationsEnabled)
-                    .onChange(of: notificationsEnabled) { _, newValue in
-                        NotificationService.shared.notificationsEnabled = newValue
-                    }
-                Toggle("启用 IMAP IDLE 实时秒级收信", isOn: $controller.idlePushEnabled)
-                    .onChange(of: controller.idlePushEnabled) { _, _ in
-                        Task { await controller.startIdleWatchersIfEnabled() }
-                    }
-                Picker("历史邮件本地缓存范围", selection: $controller.historySyncDays) {
-                    Text("最近 30 天").tag(30)
-                    Text("最近 1 年（推荐）").tag(365)
-                    Text("全部历史邮件").tag(0)
-                }
-                .onChange(of: controller.historySyncDays) { _, _ in
-                    controller.startBackgroundBackfillLoop(forceRestart: true)
-                }
-                Picker("后台定时收信频率", selection: $controller.syncIntervalSeconds) {
-                    Text("每 1 分钟").tag(60)
-                    Text("每 3 分钟（推荐）").tag(180)
-                    Text("每 5 分钟").tag(300)
-                    Text("每 15 分钟").tag(900)
-                    Text("每 30 分钟").tag(1800)
-                    Text("仅手动同步").tag(0)
-                }
-                .onChange(of: controller.syncIntervalSeconds) { _, _ in
-                    controller.restartBackgroundSyncLoop()
-                }
-                Toggle("低电量模式自动降频省电", isOn: Binding(
-                    get: { controller.syncScheduler.lowPowerAdaptiveEnabled },
-                    set: { controller.syncScheduler.lowPowerAdaptiveEnabled = $0 }
-                ))
-
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(syncRuntimeStatusLabel)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        if let lastSync = controller.syncScheduler.lastSyncAt {
-                            Text("上次同步：\(lastSync.formatted(date: .omitted, time: .shortened)) · \(controller.syncScheduler.lastSyncSummary ?? "就绪")")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                        }
-                    }
-                    Spacer()
-                    if controller.syncIntervalSeconds > 0 {
-                        Button(controller.syncScheduler.isPaused ? "恢复" : "暂停") {
-                            controller.toggleScheduledSyncPause()
-                        }
-                        .controlSize(.small)
-                    }
-                    Button("立即同步") {
-                        Task { await controller.syncNow() }
-                    }
-                    .controlSize(.small)
-                    .disabled(controller.syncScheduler.isSyncing || controller.inboxVM.isSyncing)
-                }
-            }
-
-            Section("应用内在线更新") {
-                UpdaterSettingsSectionView(updater: controller.updater)
-            }
-
-            Section("OAuth2 浏览器一键登录配置（可选）") {
-                OAuthSettingsSectionView()
-            }
-
-            Section("已连接邮箱账号 (\(controller.inboxVM.accounts.count))") {
-                if controller.inboxVM.accounts.isEmpty {
-                    HStack {
-                        Text("尚未添加邮箱账号")
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("+ 添加更多邮箱") {
-                            controller.showAddAccountModal = true
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                    }
-                } else {
-                    ForEach(controller.inboxVM.accounts) { acc in
-                        HStack(spacing: 10) {
-                            AccountAvatarView(account: acc, size: 26, avatarService: controller.avatarService)
-                            VStack(alignment: .leading) {
-                                Text(acc.displayName ?? acc.provider.displayName)
-                                    .font(.callout.weight(.medium))
-                                Text("\(acc.email) · \(acc.provider.protocolTag)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button("重命名") {
-                                renameDraft = acc.displayName ?? acc.provider.displayName
-                                accountPendingRename = acc
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            Button("移除", role: .destructive) {
-                                accountPendingDelete = acc
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                    }
-                    HStack {
-                        Spacer()
-                        Button("+ 添加更多邮箱") {
-                            controller.showAddAccountModal = true
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-            }
+            updatesTab
+                .tabItem { Label("更新", systemImage: "arrow.down.circle") }
         }
-        .formStyle(.grouped)
-        .frame(width: 580, height: 600)
+        .frame(width: 560, height: 420)
         .onAppear {
             controller.launchAtLogin.refreshStatus()
         }
@@ -448,25 +293,252 @@ struct SettingsView: View {
             }
         }
     }
+
+    // MARK: Tab 1: General
+
+    private var generalTab: some View {
+        Form {
+            Section("启动与后台") {
+                HStack {
+                    Toggle("开机自动启动 AetherMail", isOn: Binding(
+                        get: { controller.launchAtLogin.isEnabled },
+                        set: { controller.launchAtLogin.setEnabled($0) }
+                    ))
+                    Spacer()
+                    Text(controller.launchAtLogin.status.descriptionText)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(controller.launchAtLogin.status == .enabled ? .green : .secondary)
+                }
+
+                if controller.launchAtLogin.status == .requiresApproval {
+                    HStack {
+                        Text("需在系统「登录项」中手动允许")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        Button("打开系统设置") {
+                            controller.launchAtLogin.openSystemSettings()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                if let err = controller.launchAtLogin.lastErrorMessage {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+
+                Toggle("开机时静默启动到菜单栏", isOn: Binding(
+                    get: { controller.launchAtLogin.launchSilentlyAtLogin },
+                    set: { controller.launchAtLogin.launchSilentlyAtLogin = $0 }
+                ))
+
+                Toggle("关闭主窗口后保持菜单栏常驻", isOn: Binding(
+                    get: { controller.launchAtLogin.keepRunningInMenuBarOnClose },
+                    set: { controller.launchAtLogin.keepRunningInMenuBarOnClose = $0 }
+                ))
+            }
+
+            Section("通知") {
+                Toggle("新邮件与验证码桌面通知", isOn: $notificationsEnabled)
+                    .onChange(of: notificationsEnabled) { _, newValue in
+                        NotificationService.shared.notificationsEnabled = newValue
+                    }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: Tab 2: Accounts
+
+    private var accountsTab: some View {
+        Form {
+            Section("已连接账号 (\(controller.inboxVM.accounts.count))") {
+                if controller.inboxVM.accounts.isEmpty {
+                    HStack {
+                        Text("尚未添加邮箱账号")
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("添加邮箱") {
+                            controller.showAddAccountModal = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                } else {
+                    ForEach(controller.inboxVM.accounts) { acc in
+                        HStack(spacing: 10) {
+                            AccountAvatarView(account: acc, size: 26, avatarService: controller.avatarService)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(acc.displayName ?? acc.provider.displayName)
+                                    .font(.callout.weight(.medium))
+                                Text(acc.email)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("重命名") {
+                                renameDraft = acc.displayName ?? acc.provider.displayName
+                                accountPendingRename = acc
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            Button("移除", role: .destructive) {
+                                accountPendingDelete = acc
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                    HStack {
+                        Spacer()
+                        Button("添加更多邮箱") {
+                            controller.showAddAccountModal = true
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+
+            Section("OAuth2 Client ID（可选）") {
+                OAuthSettingsSectionView()
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: Tab 3: Sync & Storage
+
+    private var syncAndStorageTab: some View {
+        Form {
+            Section("定时收信与推送") {
+                Toggle("IMAP IDLE 实时推送", isOn: $controller.idlePushEnabled)
+                    .onChange(of: controller.idlePushEnabled) { _, _ in
+                        Task { await controller.startIdleWatchersIfEnabled() }
+                    }
+
+                Picker("定时收信频率", selection: $controller.syncIntervalSeconds) {
+                    Text("每 1 分钟").tag(60)
+                    Text("每 3 分钟（推荐）").tag(180)
+                    Text("每 5 分钟").tag(300)
+                    Text("每 15 分钟").tag(900)
+                    Text("每 30 分钟").tag(1800)
+                    Text("仅手动同步").tag(0)
+                }
+                .onChange(of: controller.syncIntervalSeconds) { _, _ in
+                    controller.restartBackgroundSyncLoop()
+                }
+
+                Toggle("低电量模式自动降频省电", isOn: Binding(
+                    get: { controller.syncScheduler.lowPowerAdaptiveEnabled },
+                    set: { controller.syncScheduler.lowPowerAdaptiveEnabled = $0 }
+                ))
+
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(syncRuntimeStatusLabel)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if let lastSync = controller.syncScheduler.lastSyncAt {
+                            Text("上次同步：\(lastSync.formatted(date: .omitted, time: .shortened))")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    Spacer()
+                    if controller.syncIntervalSeconds > 0 {
+                        Button(controller.syncScheduler.isPaused ? "恢复" : "暂停") {
+                            controller.toggleScheduledSyncPause()
+                        }
+                        .controlSize(.small)
+                    }
+                    Button("立即同步") {
+                        Task { await controller.syncNow() }
+                    }
+                    .controlSize(.small)
+                    .disabled(controller.syncScheduler.isSyncing || controller.inboxVM.isSyncing)
+                }
+            }
+
+            Section("历史范围与本地存储") {
+                Picker("历史邮件同步范围", selection: $controller.historySyncDays) {
+                    Text("最近 30 天").tag(30)
+                    Text("最近 1 年（推荐）").tag(365)
+                    Text("全部历史邮件").tag(0)
+                }
+                .onChange(of: controller.historySyncDays) { _, _ in
+                    controller.startBackgroundBackfillLoop(forceRestart: true)
+                }
+
+                if let stats = controller.inboxVM.storageStats {
+                    LabeledContent("已索引邮件") {
+                        Text("\(stats.messageCount) 封")
+                            .font(.callout.monospacedDigit())
+                    }
+                    LabeledContent("本地归档体积") {
+                        let totalBytes = Int64(stats.physicalBlobBytes + stats.sqliteBytes)
+                        Text(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))
+                            .font(.callout.monospacedDigit())
+                    }
+                }
+
+                HStack {
+                    Text(controller.inboxVM.isBackfillingHistory
+                         ? "正在回填历史邮件（已拉取 \(controller.inboxVM.backfillFetchedTotal) 封）"
+                         : "手动拉取更早的历史邮件")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if controller.inboxVM.isBackfillingHistory || controller.inboxVM.isBackfillPaused {
+                        Button(controller.inboxVM.isBackfillPaused ? "继续" : "暂停") {
+                            controller.toggleBackfillPause()
+                        }
+                        .controlSize(.small)
+                    } else {
+                        Button("拉取更早邮件") {
+                            controller.startBackgroundBackfillLoop(forceRestart: true)
+                        }
+                        .controlSize(.small)
+                        .disabled(controller.inboxVM.accounts.isEmpty)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: Tab 4: Updates
+
+    private var updatesTab: some View {
+        Form {
+            Section("应用内在线更新") {
+                UpdaterSettingsSectionView(updater: controller.updater)
+            }
+        }
+        .formStyle(.grouped)
+    }
+
     private var syncRuntimeStatusLabel: String {
         if controller.syncScheduler.isSyncing || controller.inboxVM.isSyncing {
-            return "正在同步全部账号…"
+            return "正在同步…"
         }
         if !controller.syncScheduler.isNetworkAvailable {
-            return "网络离线 · 已暂停定时轮询"
+            return "网络离线"
         }
         if controller.syncScheduler.isPaused {
-            return "定时收信已手动暂停"
+            return "定时收信已暂停"
         }
         let effective = controller.syncScheduler.effectiveIntervalSeconds
         if effective <= 0 {
-            return "当前为仅手动同步模式"
+            return "仅手动同步"
         }
         if let next = controller.syncScheduler.nextSyncAt {
-            let suffix = controller.syncScheduler.isLowPowerMode && controller.syncScheduler.lowPowerAdaptiveEnabled ? "（低电量降频中）" : ""
-            return "下次定时收信：\(next.formatted(date: .omitted, time: .shortened))\(suffix)"
+            let suffix = controller.syncScheduler.isLowPowerMode && controller.syncScheduler.lowPowerAdaptiveEnabled ? "（省电模式）" : ""
+            return "下次同步：\(next.formatted(date: .omitted, time: .shortened))\(suffix)"
         }
-        return "定时调度准备就绪"
+        return "定时调度就绪"
     }
 }
 
@@ -479,7 +551,7 @@ private struct OAuthSettingsSectionView: View {
     var body: some View {
         TextField("Google OAuth2 Client ID", text: $gmailClientId)
             .textFieldStyle(.roundedBorder)
-        TextField("Microsoft / Outlook OAuth2 Client ID", text: $outlookClientId)
+        TextField("Microsoft OAuth2 Client ID", text: $outlookClientId)
             .textFieldStyle(.roundedBorder)
         HStack {
             if savedHint {
@@ -496,12 +568,14 @@ private struct OAuthSettingsSectionView: View {
                 savedHint = true
             }
             .buttonStyle(.bordered)
-            Button("保存 Client ID") {
+            .controlSize(.small)
+            Button("保存") {
                 store.saveClientId(gmailClientId, for: .gmail)
                 store.saveClientId(outlookClientId, for: .outlook)
                 savedHint = true
             }
             .buttonStyle(.borderedProminent)
+            .controlSize(.small)
         }
         .onAppear {
             gmailClientId = store.clientId(for: .gmail)
@@ -516,20 +590,22 @@ private struct UpdaterSettingsSectionView: View {
     var body: some View {
         LabeledContent("当前版本") {
             Text("v\(updater.currentVersion) (Build \(updater.currentBuild))")
-                .font(.callout.monospaced())
+                .font(.callout.monospacedDigit())
         }
-        TextField("更新源 Feed URL (appcast.json)", text: $updater.feedURLString)
+        TextField("更新源 URL (appcast.json)", text: $updater.feedURLString)
             .textFieldStyle(.roundedBorder)
-        Toggle("启动时自动检查在线更新", isOn: $updater.autoCheckOnLaunch)
+        Toggle("启动时自动检查更新", isOn: $updater.autoCheckOnLaunch)
         HStack {
-            Button("恢复默认 GitHub Releases 源") {
+            Button("恢复默认源") {
                 updater.feedURLString = AppUpdaterService.defaultFeedURL
             }
+            .controlSize(.small)
             Spacer()
-            Button(updater.isOperationActive ? "更新进行中…" : "立即检查更新") {
+            Button(updater.isOperationActive ? "检查中…" : "检查更新") {
                 Task { await updater.checkForUpdates(userInitiated: true) }
             }
             .buttonStyle(.borderedProminent)
+            .controlSize(.small)
             .disabled(updater.isOperationActive)
         }
     }
