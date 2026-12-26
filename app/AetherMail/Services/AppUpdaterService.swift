@@ -70,6 +70,32 @@ public struct AppcastManifest: Codable, Equatable, Sendable {
         case minMacos = "min_macos"
     }
 
+    private enum FallbackCamelKeys: String, CodingKey {
+        case releaseDate, notesMarkdown, downloadUrl, sizeBytes, minMacos
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let alt = try decoder.container(keyedBy: FallbackCamelKeys.self)
+        self.version = try c.decode(String.self, forKey: .version)
+        self.build = try c.decodeIfPresent(Int.self, forKey: .build)
+        self.releaseDate = try c.decodeIfPresent(String.self, forKey: .releaseDate)
+            ?? (try alt.decodeIfPresent(String.self, forKey: .releaseDate))
+        self.notesMarkdown = try c.decodeIfPresent(String.self, forKey: .notesMarkdown)
+            ?? (try alt.decodeIfPresent(String.self, forKey: .notesMarkdown))
+            ?? ""
+        if let snakeURL = try c.decodeIfPresent(String.self, forKey: .downloadUrl) {
+            self.downloadUrl = snakeURL
+        } else {
+            self.downloadUrl = try alt.decode(String.self, forKey: .downloadUrl)
+        }
+        self.sha256 = try c.decode(String.self, forKey: .sha256)
+        self.sizeBytes = try c.decodeIfPresent(UInt64.self, forKey: .sizeBytes)
+            ?? (try alt.decodeIfPresent(UInt64.self, forKey: .sizeBytes))
+        self.minMacos = try c.decodeIfPresent(String.self, forKey: .minMacos)
+            ?? (try alt.decodeIfPresent(String.self, forKey: .minMacos))
+    }
+
     public init(
         version: String,
         build: Int? = nil,
