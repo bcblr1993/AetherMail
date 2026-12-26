@@ -33,6 +33,64 @@ struct HairlineDivider: View {
     }
 }
 
+/// Native macOS 26+ Liquid Glass surface for compact floating bars/toasts, with macOS 15 & Reduce Transparency fallbacks.
+struct AetherFloatingGlassSurface: ViewModifier {
+    let cornerRadius: CGFloat
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let strokeColor = contrast == .increased ? Color.primary.opacity(0.30) : AetherPalette.hairlineStrong
+        if reduceTransparency {
+            content
+                .background(Color(nsColor: .windowBackgroundColor), in: shape)
+                .overlay(shape.stroke(strokeColor, lineWidth: contrast == .increased ? 1 : 0.5))
+        } else if #available(macOS 26.0, *) {
+            content
+                .glassEffect(.regular, in: shape)
+                .overlay(shape.stroke(strokeColor, lineWidth: 0.5))
+        } else {
+            content
+                .background(.regularMaterial, in: shape)
+                .overlay(shape.stroke(strokeColor, lineWidth: 0.5))
+        }
+    }
+}
+
+struct AetherFloatingGlassCapsule: ViewModifier {
+    var tint: Color? = nil
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        if reduceTransparency {
+            content
+                .background((tint ?? Color(nsColor: .controlBackgroundColor)).opacity(tint == nil ? 1.0 : 0.22), in: Capsule())
+        } else if #available(macOS 26.0, *) {
+            if let tint {
+                content
+                    .glassEffect(.regular.tint(tint.opacity(0.22)), in: Capsule())
+            } else {
+                content
+                    .glassEffect(.regular, in: Capsule())
+            }
+        } else {
+            content
+                .background((tint ?? Color.secondary).opacity(0.14), in: Capsule())
+        }
+    }
+}
+
+extension View {
+    func aetherFloatingGlass(cornerRadius: CGFloat = AetherRadius.md) -> some View {
+        modifier(AetherFloatingGlassSurface(cornerRadius: cornerRadius))
+    }
+
+    func aetherGlassCapsule(tint: Color? = nil) -> some View {
+        modifier(AetherFloatingGlassCapsule(tint: tint))
+    }
+}
+
 struct ModalBackdrop<Content: View>: View {
     let onDismiss: () -> Void
     @ViewBuilder let content: () -> Content

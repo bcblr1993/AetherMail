@@ -104,6 +104,15 @@ struct SidebarPaneView: View {
                             activeIcon: "star.fill",
                             count: inboxVM.starredCount
                         )
+                        if inboxVM.snoozedCount > 0 || inboxVM.selectedView == .snoozed {
+                            sidebarRow(
+                                view: .snoozed,
+                                title: "待办提醒",
+                                icon: "clock",
+                                activeIcon: "clock.fill",
+                                count: inboxVM.snoozedCount
+                            )
+                        }
                         sidebarRow(
                             view: .sent,
                             title: "已发送",
@@ -314,6 +323,7 @@ struct SidebarPaneView: View {
         switch view {
         case .unified: return "sidebar-row-unified"
         case .starred: return "sidebar-row-starred"
+        case .snoozed: return "sidebar-row-snoozed"
         case .sent: return "sidebar-row-sent"
         case .archive: return "sidebar-row-archive"
         case .trash: return "sidebar-row-trash"

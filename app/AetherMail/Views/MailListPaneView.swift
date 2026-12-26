@@ -5,6 +5,7 @@ import SwiftUI
 
 struct MailListPaneView: View {
     let inboxVM: InboxViewModel
+    var isCompactDensity: Bool = false
     var onReplyMessage: ((String) -> Void)? = nil
     var onReplyAllMessage: ((String) -> Void)? = nil
     var onForwardMessage: ((String) -> Void)? = nil
@@ -13,6 +14,7 @@ struct MailListPaneView: View {
         switch inboxVM.selectedView {
         case .unified: return "统一收件箱"
         case .starred: return "星标重要"
+        case .snoozed: return "待办提醒"
         case .sent: return "已发送"
         case .archive: return "已归档"
         case .trash: return "废纸篓"
@@ -138,7 +140,9 @@ struct MailListPaneView: View {
                                 MailRowView(
                                     message: msg,
                                     extraction: inboxVM.extractionsByMessageId[msg.id],
+                                    snoozeEntry: inboxVM.snoozedEntriesById[msg.id],
                                     isSelected: isSelected,
+                                    isCompactDensity: isCompactDensity,
                                     onToggleRead: { Task { await inboxVM.toggleRead(messageId: msg.id) } },
                                     onArchive: { Task { await inboxVM.archiveMessage(id: msg.id) } },
                                     onTrash: { Task { await inboxVM.moveMessageToTrash(id: msg.id) } }
@@ -173,6 +177,19 @@ struct MailListPaneView: View {
                                         Button("转发") { onForwardMessage(msg.id) }
                                     }
                                     Divider()
+                                    if inboxVM.snoozedEntriesById[msg.id] != nil {
+                                        Button("恢复至收件箱") {
+                                            Task { await inboxVM.unsnoozeMessage(id: msg.id) }
+                                        }
+                                    } else {
+                                        Menu("稍后提醒") {
+                                            ForEach(SnoozePreset.allCases, id: \.self) { preset in
+                                                Button(preset.title) {
+                                                    Task { await inboxVM.snoozeMessage(id: msg.id, until: preset.targetDate()) }
+                                                }
+                                            }
+                                        }
+                                    }
                                     Button("归档") {
                                         Task { await inboxVM.archiveMessage(id: msg.id) }
                                     }
@@ -294,7 +311,9 @@ struct MailListPaneView: View {
 private struct MailRowView: View {
     let message: MessageSummary
     let extraction: ExtractionResult?
+    var snoozeEntry: SnoozeEntry? = nil
     let isSelected: Bool
+    var isCompactDensity: Bool = false
     var onToggleRead: () -> Void = {}
     var onArchive: () -> Void = {}
     var onTrash: () -> Void = {}
@@ -303,6 +322,7 @@ private struct MailRowView: View {
 
     var body: some View {
         let avatar = avatarVisuals(for: message.from)
+        let avatarSize: CGFloat = isCompactDensity ? 24 : 28
 
         HStack(alignment: .top, spacing: 10) {
             // Left unread rail + restrained avatar
@@ -310,19 +330,19 @@ private struct MailRowView: View {
                 Circle()
                     .fill(message.isRead ? Color.clear : Color.accentColor)
                     .frame(width: 6, height: 6)
-                    .padding(.top, 11)
+                    .padding(.top, isCompactDensity ? 9 : 11)
 
                 ZStack {
                     Circle()
                         .fill(avatar.tint)
-                        .frame(width: 28, height: 28)
+                        .frame(width: avatarSize, height: avatarSize)
                     Text(avatar.initials)
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: isCompactDensity ? 10 : 11, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.92))
                 }
             }
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: isCompactDensity ? 2 : 3) {
                 HStack(spacing: 5) {
                     Text(message.from.name ?? message.from.address)
                         .font(.system(size: 13, weight: message.isRead ? .medium : .semibold))
@@ -358,6 +378,11 @@ private struct MailRowView: View {
                             .help("删除")
                         }
                     } else {
+                        if snoozeEntry != nil {
+                            Image(systemName: "clock.fill")
+                                .font(.system(size: 10))
+                                .foregroundStyle(Color.accentColor)
+                        }
                         if message.isStarred {
                             Image(systemName: "star.fill")
                                 .font(.system(size: 10))
@@ -374,18 +399,13 @@ private struct MailRowView: View {
                     }
                 }
 
-                Text(message.subject)
-                    .font(.system(size: 12.5, weight: message.isRead ? .regular : .medium))
-                    .foregroundStyle(message.isRead ? Color.primary.opacity(0.86) : Color.primary)
-                    .lineLimit(1)
-
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(message.snippet)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text(message.subject)
+                        .font(.system(size: 12.5, weight: message.isRead ? .regular : .medium))
+                        .foregroundStyle(message.isRead ? Color.primary.opacity(0.86) : Color.primary)
                         .lineLimit(1)
 
-                    if let compactTag = compactExtractionTag {
+                    if isCompactDensity, let compactTag = compactExtractionTag {
                         Spacer(minLength: 4)
                         Text(compactTag)
                             .font(.system(size: 10.5, weight: .medium, design: .monospaced))
@@ -397,11 +417,40 @@ private struct MailRowView: View {
                             .background(Color.accentColor.opacity(0.10), in: Capsule())
                     }
                 }
+
+                if let snoozeEntry {
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock")
+                            .font(.system(size: 10))
+                        Text("提醒：\(snoozeEntry.remindAt.formatted(date: .abbreviated, time: .shortened))")
+                            .font(.caption2.monospacedDigit())
+                    }
+                    .foregroundStyle(Color.accentColor)
+                } else if !isCompactDensity {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(message.snippet)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+
+                        if let compactTag = compactExtractionTag {
+                            Spacer(minLength: 4)
+                            Text(compactTag)
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(Color.accentColor)
+                                .lineLimit(1)
+                                .fixedSize()
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Color.accentColor.opacity(0.10), in: Capsule())
+                        }
+                    }
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 10)
-        .padding(.vertical, 10)
+        .padding(.vertical, isCompactDensity ? 7 : 10)
         .background(
             isSelected ? AetherPalette.activeSurface : (isHovered ? AetherPalette.hoverSurface : Color.clear),
             in: RoundedRectangle(cornerRadius: AetherRadius.sm, style: .continuous)

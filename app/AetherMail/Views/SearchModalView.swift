@@ -158,14 +158,18 @@ struct SearchModalView: View {
             }
             .frame(width: 600)
             .background(
-                Color(nsColor: .windowBackgroundColor),
+                Color(nsColor: .windowBackgroundColor).opacity(0.94),
+                in: RoundedRectangle(cornerRadius: AetherRadius.xl, style: .continuous)
+            )
+            .background(
+                .ultraThickMaterial,
                 in: RoundedRectangle(cornerRadius: AetherRadius.xl, style: .continuous)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: AetherRadius.xl, style: .continuous)
                     .stroke(AetherPalette.hairlineStrong, lineWidth: 0.5)
             )
-            .shadow(color: .black.opacity(0.28), radius: 24, y: 10)
+            .shadow(color: .black.opacity(0.32), radius: 26, y: 10)
             .padding(.top, 64)
             .frame(maxHeight: .infinity, alignment: .top)
         }

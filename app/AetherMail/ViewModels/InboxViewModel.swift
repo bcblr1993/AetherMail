@@ -33,6 +33,7 @@ public final class InboxViewModel {
     public var selectedMessageDetail: MessageDetail?
     public var selectedThreadMessages: [MessageSummary] = []
     public var pendingUndoAction: UndoableMailAction?
+    public var snoozedEntriesById: [String: SnoozeEntry] = [:]
     public var extractionsByMessageId: [String: ExtractionResult] = [:]
     public var storageStats: StorageStats?
     public var isLoading: Bool = false
@@ -47,6 +48,7 @@ public final class InboxViewModel {
     public var toastMessage: String?
 
     private let coreClient: any CoreClientProtocol
+    private let snoozeStore: SnoozeStore
     private var detailLoadTask: Task<Void, Never>?
     private var reloadDebounceTask: Task<Void, Never>?
     private var cursorsByView: [SidebarView: PageCursor] = [:]
@@ -57,8 +59,10 @@ public final class InboxViewModel {
         userDefaults: UserDefaults(suiteName: "com.aethermail.inbox-fallback") ?? .standard
     )
 
-    public init(coreClient: any CoreClientProtocol) {
+    public init(coreClient: any CoreClientProtocol, snoozeStore: SnoozeStore = SnoozeStore()) {
         self.coreClient = coreClient
+        self.snoozeStore = snoozeStore
+        self.snoozedEntriesById = Dictionary(uniqueKeysWithValues: snoozeStore.allEntries().map { ($0.messageId, $0) })
     }
 
     public var unreadTotalCount: Int {
@@ -94,6 +98,8 @@ public final class InboxViewModel {
                 if isExcludedFromUnified(msg) { return false }
             case .starred:
                 if !msg.isStarred || folderRole(for: msg) == .trash { return false }
+            case .snoozed:
+                if snoozedEntriesById[msg.id] == nil { return false }
             case .sent:
                 if folderRole(for: msg) != .sent { return false }
             case .archive:
@@ -138,6 +144,9 @@ public final class InboxViewModel {
             return count
         }
         return messages.filter { $0.isStarred && folderRole(for: $0) != .trash }.count
+    }
+    public var snoozedCount: Int {
+        snoozedEntriesById.count
     }
     public var sentCount: Int {
         if let count = serverViewCounts[.sent], nextCursor != nil || messages.count >= 200 {
@@ -229,6 +238,8 @@ public final class InboxViewModel {
             return ListMessagesQuery(cursor: cursor, limit: limit)
         case .starred:
             return ListMessagesQuery(starredOnly: true, cursor: cursor, limit: limit)
+        case .snoozed:
+            return ListMessagesQuery(folderRole: .archive, cursor: cursor, limit: limit)
         case .sent:
             return ListMessagesQuery(folderRole: .sent, cursor: cursor, limit: limit)
         case .archive:
@@ -749,6 +760,66 @@ public final class InboxViewModel {
             errorMessage = "撤销失败：\(FriendlyErrorTranslator.translate(error).summary)"
             await loadInitial(preservingError: true)
         }
+    }
+
+    public func snoozeMessage(id: String, until targetDate: Date) async {
+        guard let orig = messages.first(where: { $0.id == id }) else { return }
+        let entry = SnoozeEntry(
+            messageId: orig.id,
+            originalFolderId: orig.folderId,
+            subject: orig.subject,
+            remindAt: targetDate
+        )
+        snoozeStore.snooze(entry)
+        snoozedEntriesById[orig.id] = entry
+
+        let accId = orig.accountId
+        let archiveFolderId = foldersByAccountId[accId]?.first(where: { $0.role == .archive })?.id
+        if let idx = messages.firstIndex(where: { $0.id == id }) {
+            if let archiveFolderId {
+                messages[idx].folderId = archiveFolderId
+            }
+        }
+        try? await coreClient.archiveMessages(messageIds: [id], archiveFolderId: archiveFolderId)
+        await refreshFolders(for: accounts)
+        await refreshAuxiliaryViewCounts()
+        if selectedMessageId == id {
+            selectedMessageId = filteredMessages.first?.id
+            await reloadCurrentDetailAfterListChange()
+        }
+        toastMessage = "已设稍后提醒：\(targetDate.formatted(date: .abbreviated, time: .shortened))"
+    }
+
+    public func unsnoozeMessage(id: String) async {
+        guard let entry = snoozeStore.remove(messageId: id) else { return }
+        snoozedEntriesById.removeValue(forKey: id)
+        try? await coreClient.mutateMessages(messageIds: [id], mutation: .moveToFolder(folderId: entry.originalFolderId))
+        try? await coreClient.mutateMessages(messageIds: [id], mutation: .markRead(false))
+        if let idx = messages.firstIndex(where: { $0.id == id }) {
+            messages[idx].folderId = entry.originalFolderId
+            messages[idx].isRead = false
+        }
+        await refreshFolders(for: accounts)
+        await refreshAuxiliaryViewCounts()
+        toastMessage = "已恢复至收件箱"
+    }
+
+    public func processDueSnoozes(asOf now: Date = Date()) async -> [SnoozeEntry] {
+        let due = snoozeStore.popDueEntries(asOf: now)
+        guard !due.isEmpty else { return [] }
+        for entry in due {
+            snoozedEntriesById.removeValue(forKey: entry.messageId)
+            try? await coreClient.mutateMessages(messageIds: [entry.messageId], mutation: .moveToFolder(folderId: entry.originalFolderId))
+            try? await coreClient.mutateMessages(messageIds: [entry.messageId], mutation: .markRead(false))
+            if let idx = messages.firstIndex(where: { $0.id == entry.messageId }) {
+                messages[idx].folderId = entry.originalFolderId
+                messages[idx].isRead = false
+            }
+        }
+        await refreshFolders(for: accounts)
+        await refreshAuxiliaryViewCounts()
+        toastMessage = "有 \(due.count) 封稍后提醒邮件已回到收件箱"
+        return due
     }
 
     public func archiveSelected() async {

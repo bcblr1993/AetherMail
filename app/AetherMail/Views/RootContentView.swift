@@ -34,8 +34,15 @@ public final class AppController {
     public var composeVM: ComposeViewModel
     public var showAddAccountModal: Bool = false
     public var showShortcutsModal: Bool = false
+    public var showInMailFindBar: Bool = false
     public var isCompactingStorage: Bool = false
     public var lastCompactSummary: String?
+    public var appearanceMode: AppAppearanceMode = ReadingAndComposePreferences.shared.appearanceMode {
+        didSet { ReadingAndComposePreferences.shared.appearanceMode = appearanceMode }
+    }
+    public var listDensity: MailListDensity = ReadingAndComposePreferences.shared.listDensity {
+        didSet { ReadingAndComposePreferences.shared.listDensity = listDensity }
+    }
     public var readingZoomScale: Double = ReadingAndComposePreferences.shared.readingZoomScale {
         didSet {
             let clamped = ReadingAndComposePreferences.clampZoom(readingZoomScale)
@@ -51,8 +58,10 @@ public final class AppController {
     public func resetReadingZoom() { readingZoomScale = 1.0 }
 
     private let draftStorage: FileDraftStorage
+    private let snoozeStore: SnoozeStore
     private var eventLoopTask: Task<Void, Never>?
     private var backfillTask: Task<Void, Never>?
+    private var snoozeCheckTask: Task<Void, Never>?
     private var pathMonitor: NWPathMonitor?
     private var sleepObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
@@ -77,20 +86,22 @@ public final class AppController {
         }
 
         let dataDir: URL
+        let appDir: URL
         if let dirFlagIdx = CommandLine.arguments.firstIndex(of: "--data-dir"),
            dirFlagIdx + 1 < CommandLine.arguments.count {
             dataDir = URL(fileURLWithPath: CommandLine.arguments[dirFlagIdx + 1], isDirectory: true)
-            let appDir = dataDir.deletingLastPathComponent()
+            appDir = dataDir.deletingLastPathComponent()
             try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
             self.draftStorage = FileDraftStorage(fileURL: appDir.appendingPathComponent("draft.json"))
         } else {
             let supportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
                 ?? FileManager.default.temporaryDirectory
-            let appDir = supportDir.appendingPathComponent("AetherMail", isDirectory: true)
+            appDir = supportDir.appendingPathComponent("AetherMail", isDirectory: true)
             dataDir = appDir.appendingPathComponent("data", isDirectory: true)
             try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
             self.draftStorage = FileDraftStorage(fileURL: appDir.appendingPathComponent("draft.json"))
         }
+        self.snoozeStore = SnoozeStore(fileURL: seedDemo ? nil : appDir.appendingPathComponent("snoozes.json"))
 
         let client: any CoreClientProtocol
         var initFailure: String?
@@ -106,7 +117,7 @@ public final class AppController {
         }
 
         self.coreClient = client
-        let vm = InboxViewModel(coreClient: client)
+        let vm = InboxViewModel(coreClient: client, snoozeStore: snoozeStore)
         vm.errorMessage = initFailure
         self.inboxVM = vm
         self.searchVM = SearchViewModel(coreClient: client)
@@ -140,6 +151,7 @@ public final class AppController {
         startEventLoop()
         restartBackgroundSyncLoop()
         installWakeAndNetworkMonitors()
+        startSnoozeCheckLoop()
 
         if !CommandLine.arguments.contains("--capture-ui") {
             if !isDemoMode {
@@ -157,6 +169,30 @@ public final class AppController {
             }
             if updater.autoCheckOnLaunch {
                 Task { await updater.checkForUpdates(userInitiated: false) }
+            }
+        }
+    }
+
+    private func startSnoozeCheckLoop() {
+        snoozeCheckTask?.cancel()
+        guard !CommandLine.arguments.contains("--capture-ui") else { return }
+        snoozeCheckTask = Task(priority: .utility) { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { break }
+                let due = await self.inboxVM.processDueSnoozes()
+                for item in due {
+                    await NotificationService.shared.notifyNewMessage(
+                        from: "稍后提醒",
+                        subject: item.subject,
+                        snippet: "您设置的待办提醒邮件已重新回到收件箱",
+                        accountName: nil,
+                        messageId: item.messageId
+                    )
+                }
+                if !due.isEmpty {
+                    NotificationService.shared.updateDockBadge(unreadCount: self.inboxVM.unreadTotalCount)
+                }
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
             }
         }
     }
@@ -611,6 +647,7 @@ struct RootContentView: View {
                     } else {
                         MailListPaneView(
                             inboxVM: controller.inboxVM,
+                            isCompactDensity: controller.listDensity == .compact,
                             onReplyMessage: { msgId in
                                 Task {
                                     await controller.inboxVM.selectMessage(id: msgId)
@@ -657,7 +694,8 @@ struct RootContentView: View {
                             readingZoomScale: controller.readingZoomScale,
                             onZoomIn: { controller.zoomInReading() },
                             onZoomOut: { controller.zoomOutReading() },
-                            onZoomReset: { controller.resetReadingZoom() }
+                            onZoomReset: { controller.resetReadingZoom() },
+                            showFindBar: $controller.showInMailFindBar
                         )
                         .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
                     }
@@ -721,6 +759,7 @@ struct RootContentView: View {
 
             floatingToasts
         }
+        .preferredColorScheme(controller.appearanceMode.colorScheme)
         .frame(minWidth: 1020, minHeight: 660)
         .task {
             await controller.bootstrap()
@@ -791,7 +830,7 @@ struct RootContentView: View {
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
-                        .background(Color.orange.opacity(0.12), in: Capsule())
+                        .aetherGlassCapsule(tint: .orange)
                     }
                     .buttonStyle(.plain)
                     .help("发现新版本，点击查看更新")
@@ -865,9 +904,8 @@ struct RootContentView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.12)))
-                .shadow(radius: 12)
+                .aetherFloatingGlass(cornerRadius: AetherRadius.md)
+                .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
             }
 
             if let errorToast = controller.inboxVM.errorMessage ?? controller.rulesVM.errorMessage ?? controller.composeVM.errorMessage {
@@ -890,9 +928,9 @@ struct RootContentView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.orange.opacity(0.35)))
-                .shadow(radius: 10)
+                .aetherFloatingGlass(cornerRadius: AetherRadius.md)
+                .overlay(RoundedRectangle(cornerRadius: AetherRadius.md, style: .continuous).stroke(Color.orange.opacity(0.35), lineWidth: 0.75))
+                .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
             }
 
             if let toast = controller.inboxVM.toastMessage ?? controller.rulesVM.toastMessage {
@@ -911,8 +949,7 @@ struct RootContentView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 9)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: AetherRadius.md, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: AetherRadius.md, style: .continuous).stroke(AetherPalette.hairlineStrong, lineWidth: 0.5))
+                .aetherFloatingGlass(cornerRadius: AetherRadius.md)
                 .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
                 .task(id: toast) {
                     let delay: UInt64 = canUndo ? 5_000_000_000 : 2_600_000_000
@@ -954,6 +991,10 @@ struct RootContentView: View {
                     controller.showShortcutsModal = false
                     return nil
                 }
+                if controller.showInMailFindBar {
+                    controller.showInMailFindBar = false
+                    return nil
+                }
                 if controller.inboxVM.selectedMessageIds.count > 1 {
                     controller.inboxVM.clearMultiSelection()
                     return nil
@@ -975,6 +1016,10 @@ struct RootContentView: View {
                 let key = event.charactersIgnoringModifiers?.lowercased()
                 if key == "r", let detail = controller.inboxVM.selectedMessageDetail {
                     controller.composeVM.openReply(to: detail, accounts: controller.inboxVM.accounts)
+                    return nil
+                }
+                if key == "f", controller.inboxVM.selectedMessageDetail != nil {
+                    controller.showInMailFindBar = true
                     return nil
                 }
                 if key == "z", !isTypingInText, controller.inboxVM.pendingUndoAction != nil {
@@ -1091,13 +1136,13 @@ struct RootContentView: View {
         controller.showAddAccountModal = false
 
         controller.updater.state = .available(AppcastManifest(
-            version: "1.9.1",
-            build: 14,
-            releaseDate: "2026-12-29T12:00:00Z",
-            notesMarkdown: "- 支持 SQLite 一键压缩与自动回收空闲页（VACUUM）及历史智能分类重跑\n- 开启系统级 TCP SO_KEEPALIVE 与休眠前主动释放 IDLE 套接字，新增设置页隐私诊断日志导出",
-            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v1.9.1/AetherMail-1.9.1-arm64.zip",
+            version: "2.0.1",
+            build: 15,
+            releaseDate: "2026-12-30T12:00:00Z",
+            notesMarkdown: "- 支持邮件稍后提醒（Snooze）与定时自动回流收件箱\n- 新增正文内 ⌘F 查找、主题外观切换与列表密度选择，并原生适配 macOS Liquid Glass 浮层",
+            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v2.0.1/AetherMail-2.0.1-arm64.zip",
             sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-            sizeBytes: 17_400_000,
+            sizeBytes: 17_500_000,
             minMacos: "15.0"
         ))
         controller.updater.isPresented = true

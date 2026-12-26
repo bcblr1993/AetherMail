@@ -17,10 +17,48 @@ struct ReadingPaneView: View {
     var onZoomIn: () -> Void = {}
     var onZoomOut: () -> Void = {}
     var onZoomReset: () -> Void = {}
+    @Binding var showFindBar: Bool
+
+    init(
+        inboxVM: InboxViewModel,
+        coreClient: any CoreClientProtocol,
+        keychainStore: any KeychainStoreProtocol,
+        sanitizer: HTMLSanitizer,
+        onReply: @escaping (MessageDetail) -> Void,
+        onReplyAll: @escaping (MessageDetail) -> Void,
+        onForward: @escaping (MessageDetail) -> Void,
+        onOpenAddAccount: @escaping () -> Void,
+        onLoadDemoData: @escaping () -> Void,
+        readingZoomScale: Double = 1.0,
+        onZoomIn: @escaping () -> Void = {},
+        onZoomOut: @escaping () -> Void = {},
+        onZoomReset: @escaping () -> Void = {},
+        showFindBar: Binding<Bool> = .constant(false)
+    ) {
+        self.inboxVM = inboxVM
+        self.coreClient = coreClient
+        self.keychainStore = keychainStore
+        self.sanitizer = sanitizer
+        self.onReply = onReply
+        self.onReplyAll = onReplyAll
+        self.onForward = onForward
+        self.onOpenAddAccount = onOpenAddAccount
+        self.onLoadDemoData = onLoadDemoData
+        self.readingZoomScale = readingZoomScale
+        self.onZoomIn = onZoomIn
+        self.onZoomOut = onZoomOut
+        self.onZoomReset = onZoomReset
+        self._showFindBar = showFindBar
+    }
 
     @State private var blockRemoteImages = false
     @State private var forceLightCanvas = false
     @State private var showThreadList = false
+    @State private var findQuery = ""
+    @State private var findTriggerToken = 0
+    @State private var findBackwards = false
+    @State private var findMatchFound: Bool? = nil
+    @FocusState private var isFindFieldFocused: Bool
     @State private var quickReplyText = ""
     @State private var isSendingQuickReply = false
     @State private var webContentHeight: CGFloat = 320
@@ -34,6 +72,11 @@ struct ReadingPaneView: View {
             if let detail = inboxVM.selectedMessageDetail {
                 readingToolbar(detail: detail)
                 HairlineDivider()
+
+                if showFindBar {
+                    inMailFindBar(detail: detail)
+                    HairlineDivider()
+                }
 
                 ScrollViewReader { scrollProxy in
                     ScrollView {
@@ -74,7 +117,17 @@ struct ReadingPaneView: View {
                         webContentHeight = 320
                         inlineAttachments = []
                         forceLightCanvas = false
+                        findQuery = ""
+                        findMatchFound = nil
                         scrollProxy.scrollTo("reading-pane-top", anchor: .top)
+                    }
+                    .onChange(of: showFindBar) { _, shown in
+                        if shown {
+                            isFindFieldFocused = true
+                        } else {
+                            findQuery = ""
+                            findMatchFound = nil
+                        }
                     }
                     .task(id: "\(detail.summary.id)-\(blockRemoteImages)") {
                         let rawHTML = detail.sanitizedHtmlBody ?? detail.htmlBody ?? ""
@@ -177,6 +230,34 @@ struct ReadingPaneView: View {
                 Task { await inboxVM.toggleStarSelected() }
             }
 
+            if inboxVM.snoozedEntriesById[detail.summary.id] != nil {
+                toolbarIconButton(
+                    systemName: "clock.fill",
+                    tint: Color.accentColor,
+                    help: "取消提醒并恢复至收件箱"
+                ) {
+                    Task { await inboxVM.unsnoozeMessage(id: detail.summary.id) }
+                }
+            } else {
+                Menu {
+                    ForEach(SnoozePreset.allCases, id: \.self) { preset in
+                        Button(preset.title) {
+                            Task { await inboxVM.snoozeMessage(id: detail.summary.id, until: preset.targetDate()) }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "clock")
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 26)
+                        .contentShape(RoundedRectangle(cornerRadius: AetherRadius.xs, style: .continuous))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("稍后提醒")
+            }
+
             Spacer()
 
             if strippedTotal > 0 {
@@ -191,6 +272,10 @@ struct ReadingPaneView: View {
                 Button("全部回复") { onReplyAll(detail) }
                 Button(detail.summary.isRead ? "标为未读" : "标为已读") {
                     Task { await inboxVM.toggleReadSelected() }
+                }
+                Button("在正文中查找 (⌘F)") {
+                    showFindBar = true
+                    isFindFieldFocused = true
                 }
                 Divider()
                 Toggle("屏蔽远程图片", isOn: $blockRemoteImages)
@@ -413,6 +498,84 @@ struct ReadingPaneView: View {
         }
     }
 
+    private func inMailFindBar(detail: MessageDetail) -> some View {
+        let isHTML = !(detail.sanitizedHtmlBody ?? detail.htmlBody ?? "").isEmpty
+        let plainTextMatchCount: Int? = {
+            guard !isHTML else { return nil }
+            let needle = findQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !needle.isEmpty else { return nil }
+            let body = detail.textBody ?? detail.summary.snippet
+            var count = 0
+            var range = body.startIndex..<body.endIndex
+            while let found = body.range(of: needle, options: [.caseInsensitive], range: range) {
+                count += 1
+                range = found.upperBound..<body.endIndex
+            }
+            return count
+        }()
+
+        return HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+            TextField("在邮件正文中查找…", text: $findQuery)
+                .textFieldStyle(.plain)
+                .font(.callout)
+                .focused($isFindFieldFocused)
+                .onSubmit {
+                    findBackwards = false
+                    findTriggerToken &+= 1
+                }
+
+            if let count = plainTextMatchCount {
+                Text(count == 0 ? "未找到" : "\(count) 处匹配")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(count == 0 ? .orange : .secondary)
+            } else if isHTML && !findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && findMatchFound == false {
+                Text("未找到")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
+
+            if isHTML {
+                Button {
+                    findBackwards = true
+                    findTriggerToken &+= 1
+                } label: {
+                    Image(systemName: "chevron.up")
+                        .font(.caption)
+                }
+                .buttonStyle(.borderless)
+                .disabled(findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .help("上一处")
+
+                Button {
+                    findBackwards = false
+                    findTriggerToken &+= 1
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.caption)
+                }
+                .buttonStyle(.borderless)
+                .disabled(findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .help("下一处")
+            }
+
+            Button {
+                showFindBar = false
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("关闭查找 (Esc)")
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 7)
+        .background(AetherPalette.subtleSurface)
+    }
+
     @ViewBuilder
     private func bodyContainer(detail: MessageDetail) -> some View {
         if let html = detail.sanitizedHtmlBody ?? detail.htmlBody, !html.isEmpty {
@@ -423,6 +586,10 @@ struct ReadingPaneView: View {
                 inlineAttachments: inlineAttachments,
                 zoomScale: CGFloat(readingZoomScale),
                 forceLightCanvas: forceLightCanvas,
+                findQuery: showFindBar ? findQuery : "",
+                findTriggerToken: findTriggerToken,
+                findBackwards: findBackwards,
+                onFindResult: { found in findMatchFound = found },
                 contentHeight: $webContentHeight
             )
             .frame(height: webContentHeight)

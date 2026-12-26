@@ -1708,6 +1708,7 @@ public enum CoreEvent: Codable, Equatable, Sendable {
 public enum SidebarView: Equatable, Hashable, Sendable {
     case unified
     case starred
+    case snoozed
     case sent
     case archive
     case trash

@@ -1,12 +1,49 @@
 import Foundation
+import SwiftUI
 
-/// Persists compose signature and reading comfort preferences in UserDefaults.
+public enum AppAppearanceMode: String, CaseIterable, Sendable {
+    case system
+    case light
+    case dark
+
+    public var title: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "浅色"
+        case .dark: return "深色"
+        }
+    }
+
+    public var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+}
+
+public enum MailListDensity: String, CaseIterable, Sendable {
+    case comfortable
+    case compact
+
+    public var title: String {
+        switch self {
+        case .comfortable: return "舒适"
+        case .compact: return "紧凑"
+        }
+    }
+}
+
+/// Persists compose signature, appearance, list density, and reading comfort preferences in UserDefaults.
 public final class ReadingAndComposePreferences: @unchecked Sendable {
     public static let shared = ReadingAndComposePreferences()
 
     private static let signatureEnabledKey = "AetherMail.SignatureEnabled"
     private static let signatureTextKey = "AetherMail.SignatureText"
     private static let readingZoomKey = "AetherMail.ReadingZoomScale"
+    private static let appearanceModeKey = "AetherMail.AppearanceMode"
+    private static let listDensityKey = "AetherMail.MailListDensity"
 
     public static let minZoom: Double = 0.85
     public static let maxZoom: Double = 1.40
@@ -41,6 +78,24 @@ public final class ReadingAndComposePreferences: @unchecked Sendable {
         }
         set {
             defaults.set(Self.clampZoom(newValue), forKey: Self.readingZoomKey)
+        }
+    }
+
+    public var appearanceMode: AppAppearanceMode {
+        get {
+            defaults.string(forKey: Self.appearanceModeKey).flatMap(AppAppearanceMode.init(rawValue:)) ?? .system
+        }
+        set {
+            defaults.set(newValue.rawValue, forKey: Self.appearanceModeKey)
+        }
+    }
+
+    public var listDensity: MailListDensity {
+        get {
+            defaults.string(forKey: Self.listDensityKey).flatMap(MailListDensity.init(rawValue:)) ?? .comfortable
+        }
+        set {
+            defaults.set(newValue.rawValue, forKey: Self.listDensityKey)
         }
     }
 

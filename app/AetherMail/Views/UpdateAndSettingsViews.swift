@@ -249,7 +249,8 @@ struct SettingsView: View {
             updatesTab
                 .tabItem { Label("更新", systemImage: "arrow.down.circle") }
         }
-        .frame(width: 560, height: 420)
+        .frame(width: 560, height: 476)
+        .preferredColorScheme(controller.appearanceMode.colorScheme)
         .onAppear {
             controller.launchAtLogin.refreshStatus()
         }
@@ -300,6 +301,31 @@ struct SettingsView: View {
 
     private var generalTab: some View {
         Form {
+            Section("外观与列表密度") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("主题外观")
+                        .font(.callout)
+                    HStack(spacing: 12) {
+                        ForEach(AppAppearanceMode.allCases, id: \.self) { mode in
+                            AppearanceTileButton(
+                                mode: mode,
+                                isSelected: controller.appearanceMode == mode
+                            ) {
+                                controller.appearanceMode = mode
+                            }
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+
+                Picker("邮件列表密度", selection: $controller.listDensity) {
+                    ForEach(MailListDensity.allCases, id: \.self) { density in
+                        Text(density.title).tag(density)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
             Section("启动与后台") {
                 HStack {
                     Toggle("开机自动启动 AetherMail", isOn: Binding(
@@ -682,6 +708,79 @@ private struct UpdaterSettingsSectionView: View {
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
             .disabled(updater.isOperationActive)
+        }
+    }
+}
+
+private struct AppearanceTileButton: View {
+    let mode: AppAppearanceMode
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 6) {
+                tilePreview
+                    .frame(width: 82, height: 52)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(Color.primary.opacity(0.14), lineWidth: 0.5)
+                    )
+                    .padding(3)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .stroke(isSelected ? Color.accentColor : Color.clear, lineWidth: 2)
+                    )
+
+                Text(mode.title)
+                    .font(.caption.weight(isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? .primary : .secondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var tilePreview: some View {
+        switch mode {
+        case .system:
+            HStack(spacing: 0) {
+                miniCanvas(dark: false)
+                miniCanvas(dark: true)
+            }
+        case .light:
+            miniCanvas(dark: false)
+        case .dark:
+            miniCanvas(dark: true)
+        }
+    }
+
+    private func miniCanvas(dark: Bool) -> some View {
+        let bg = dark ? Color(red: 0.11, green: 0.11, blue: 0.13) : Color(red: 0.96, green: 0.97, blue: 0.98)
+        let card = dark ? Color.white.opacity(0.10) : Color.white
+        let bar = dark ? Color.white.opacity(0.24) : Color.black.opacity(0.16)
+        return ZStack(alignment: .topLeading) {
+            bg
+            VStack(alignment: .leading, spacing: 4) {
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.82))
+                    .frame(width: 18, height: 4)
+                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                    .fill(card)
+                    .frame(height: 12)
+                    .overlay(alignment: .leading) {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(bar)
+                            .frame(width: 24, height: 3)
+                            .padding(.leading, 4)
+                    }
+                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                    .fill(card)
+                    .frame(height: 12)
+            }
+            .padding(6)
         }
     }
 }

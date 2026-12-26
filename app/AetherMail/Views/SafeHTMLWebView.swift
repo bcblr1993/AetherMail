@@ -49,6 +49,10 @@ struct SafeHTMLWebView: NSViewRepresentable {
     var inlineAttachments: [InlineAttachmentPayload] = []
     var zoomScale: CGFloat = 1.0
     var forceLightCanvas: Bool = false
+    var findQuery: String = ""
+    var findTriggerToken: Int = 0
+    var findBackwards: Bool = false
+    var onFindResult: ((Bool) -> Void)? = nil
     @Binding var contentHeight: CGFloat
     @Environment(\.colorScheme) private var colorScheme
 
@@ -78,28 +82,50 @@ struct SafeHTMLWebView: NSViewRepresentable {
     func updateNSView(_ webView: WKWebView, context: Context) {
         let isDark = (colorScheme == .dark) && !forceLightCanvas
         let coord = context.coordinator
-        if coord.lastRawHTML == html,
-           coord.lastBlockRemoteImages == blockRemoteImages,
-           coord.lastInlineAttachments == inlineAttachments,
-           coord.lastIsDark == isDark,
-           abs(coord.lastZoomScale - zoomScale) < 0.005 {
-            return
-        }
-        coord.lastRawHTML = html
-        coord.lastBlockRemoteImages = blockRemoteImages
-        coord.lastInlineAttachments = inlineAttachments
-        coord.lastIsDark = isDark
-        coord.lastZoomScale = zoomScale
+        let needsReload = coord.lastRawHTML != html
+            || coord.lastBlockRemoteImages != blockRemoteImages
+            || coord.lastInlineAttachments != inlineAttachments
+            || coord.lastIsDark != isDark
+            || abs(coord.lastZoomScale - zoomScale) >= 0.005
 
-        let sanitized = sanitizer.sanitize(html, blockRemoteImages: blockRemoteImages)
-        let resolvedHTML = sanitizer.resolveInlineCIDs(in: sanitized.html, attachments: inlineAttachments)
-        let wrapped = Self.wrapDocument(resolvedHTML, isDark: isDark, blockRemoteImages: blockRemoteImages, zoomScale: zoomScale)
-        if coord.lastLoadedHTML != wrapped {
-            coord.lastLoadedHTML = wrapped
-            if let forwarding = webView as? ScrollForwardingWKWebView {
-                forwarding.hasHorizontalOverflow = false
+        if needsReload {
+            coord.lastRawHTML = html
+            coord.lastBlockRemoteImages = blockRemoteImages
+            coord.lastInlineAttachments = inlineAttachments
+            coord.lastIsDark = isDark
+            coord.lastZoomScale = zoomScale
+
+            let sanitized = sanitizer.sanitize(html, blockRemoteImages: blockRemoteImages)
+            let resolvedHTML = sanitizer.resolveInlineCIDs(in: sanitized.html, attachments: inlineAttachments)
+            let wrapped = Self.wrapDocument(resolvedHTML, isDark: isDark, blockRemoteImages: blockRemoteImages, zoomScale: zoomScale)
+            if coord.lastLoadedHTML != wrapped {
+                coord.lastLoadedHTML = wrapped
+                if let forwarding = webView as? ScrollForwardingWKWebView {
+                    forwarding.hasHorizontalOverflow = false
+                }
+                webView.loadHTMLString(wrapped, baseURL: nil)
             }
-            webView.loadHTMLString(wrapped, baseURL: nil)
+        }
+
+        if coord.lastFindQuery != findQuery || coord.lastFindTriggerToken != findTriggerToken {
+            coord.lastFindQuery = findQuery
+            coord.lastFindTriggerToken = findTriggerToken
+            let trimmed = findQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                webView.evaluateJavaScript("window.getSelection()?.removeAllRanges()", completionHandler: nil)
+                onFindResult?(true)
+            } else {
+                let config = WKFindConfiguration()
+                config.caseSensitive = false
+                config.wraps = true
+                config.backwards = findBackwards
+                let report = onFindResult
+                webView.find(trimmed, configuration: config) { result in
+                    Task { @MainActor in
+                        report?(result.matchFound)
+                    }
+                }
+            }
         }
     }
 
@@ -187,6 +213,8 @@ struct SafeHTMLWebView: NSViewRepresentable {
         var lastInlineAttachments: [InlineAttachmentPayload]?
         var lastIsDark: Bool = false
         var lastZoomScale: CGFloat = 1.0
+        var lastFindQuery: String = ""
+        var lastFindTriggerToken: Int = 0
         private var pendingMeasureTask: Task<Void, Never>?
         private var resizeMeasureTask: Task<Void, Never>?
 
