@@ -1,7 +1,7 @@
 use aethermail_types::{CoreError, CoreResult};
 use rusqlite::{Connection, OptionalExtension};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+pub const CURRENT_SCHEMA_VERSION: u32 = 4;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS accounts (
@@ -226,6 +226,7 @@ pub fn run_migrations(conn: &Connection) -> CoreResult<u32> {
     apply_step(1, MIGRATION_V1)?;
     apply_step(2, MIGRATION_V2)?;
     apply_v3_migration(conn)?;
+    apply_v4_migration(conn)?;
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_blobs_zero_ref ON blobs(ref_count) WHERE ref_count <= 0;
          CREATE INDEX IF NOT EXISTS idx_messages_folder_uid ON messages(folder_id, uid);",
@@ -258,8 +259,8 @@ fn pick_newer_cursor(canonical: Option<String>, legacy: Option<String>) -> Optio
 fn apply_v3_migration(conn: &Connection) -> CoreResult<()> {
     let already_applied: Option<u32> = conn
         .query_row(
-            "SELECT version FROM schema_migrations WHERE version = ?1",
-            [CURRENT_SCHEMA_VERSION],
+            "SELECT version FROM schema_migrations WHERE version = 3",
+            [],
             |row| row.get(0),
         )
         .optional()
@@ -375,6 +376,102 @@ fn apply_v3_migration(conn: &Connection) -> CoreResult<()> {
     tx.execute(
         "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (3, ?1)",
         rusqlite::params![now_ms],
+    )
+    .map_err(map_sqlite_err)?;
+    tx.commit().map_err(map_sqlite_err)?;
+    Ok(())
+}
+
+/// Strips common reply/forward prefixes across EN/CN clients to derive a stable conversation key.
+pub fn normalize_subject_for_thread(subject: &str) -> String {
+    let mut s = subject.trim();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        let stripped = if lower.starts_with("re:") {
+            Some(&s[3..])
+        } else if lower.starts_with("fwd:") {
+            Some(&s[4..])
+        } else if lower.starts_with("fw:") {
+            Some(&s[3..])
+        } else if let Some(rest) = s.strip_prefix("回复:") {
+            Some(rest)
+        } else if let Some(rest) = s.strip_prefix("回复：") {
+            Some(rest)
+        } else if let Some(rest) = s.strip_prefix("转发:") {
+            Some(rest)
+        } else if let Some(rest) = s.strip_prefix("转发：") {
+            Some(rest)
+        } else if let Some(rest) = s.strip_prefix("Re：") {
+            Some(rest)
+        } else {
+            None
+        };
+        if let Some(next) = stripped {
+            s = next.trim();
+        } else {
+            break;
+        }
+    }
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+pub fn derive_thread_id(account_id: &str, subject: &str, fallback_id: &str) -> String {
+    let norm = normalize_subject_for_thread(subject);
+    let key = if norm.is_empty() {
+        format!("{account_id}::{fallback_id}")
+    } else {
+        format!("{account_id}::subj::{norm}")
+    };
+    let hash = blake3::hash(key.as_bytes()).to_hex();
+    format!("th:{account_id}:{}", &hash[..16])
+}
+
+/// V4 migration: backfills deterministic `thread_id` for existing IMAP messages where `thread_id IS NULL`.
+fn apply_v4_migration(conn: &Connection) -> CoreResult<()> {
+    let already_applied: Option<u32> = conn
+        .query_row(
+            "SELECT version FROM schema_migrations WHERE version = ?1",
+            [CURRENT_SCHEMA_VERSION],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_sqlite_err)?;
+
+    if already_applied.is_some() {
+        return Ok(());
+    }
+
+    let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
+    let rows_to_backfill: Vec<(String, String, String)> = {
+        let mut stmt = tx
+            .prepare("SELECT id, account_id, subject FROM messages WHERE thread_id IS NULL")
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(map_sqlite_err)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(map_sqlite_err)?
+    };
+
+    if !rows_to_backfill.is_empty() {
+        let mut update_stmt = tx
+            .prepare("UPDATE messages SET thread_id = ?2 WHERE id = ?1")
+            .map_err(map_sqlite_err)?;
+        for (msg_id, acc_id, subject) in rows_to_backfill {
+            let tid = derive_thread_id(&acc_id, &subject, &msg_id);
+            update_stmt
+                .execute(rusqlite::params![msg_id, tid])
+                .map_err(map_sqlite_err)?;
+        }
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    tx.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+        rusqlite::params![CURRENT_SCHEMA_VERSION, now_ms],
     )
     .map_err(map_sqlite_err)?;
     tx.commit().map_err(map_sqlite_err)?;

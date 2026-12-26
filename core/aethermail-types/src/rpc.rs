@@ -57,6 +57,9 @@ pub enum RpcCommand {
     ListMessages {
         query: ListMessagesQuery,
     },
+    ListThreadMessages {
+        thread_id: String,
+    },
     GetMessage {
         message_id: String,
     },

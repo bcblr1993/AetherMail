@@ -16,6 +16,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, types::Value};
 
 use crate::schema::{configure_connection, current_schema_version, map_sqlite_err};
+pub use crate::schema::{derive_thread_id, normalize_subject_for_thread};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingMutation {

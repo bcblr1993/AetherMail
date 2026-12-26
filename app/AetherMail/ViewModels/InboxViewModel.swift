@@ -31,6 +31,7 @@ public final class InboxViewModel {
     public var selectedMessageId: String?
     public var selectedMessageIds: Set<String> = []
     public var selectedMessageDetail: MessageDetail?
+    public var selectedThreadMessages: [MessageSummary] = []
     public var pendingUndoAction: UndoableMailAction?
     public var extractionsByMessageId: [String: ExtractionResult] = [:]
     public var storageStats: StorageStats?
@@ -448,6 +449,14 @@ public final class InboxViewModel {
                 merged.extraction = ext
             }
             selectedMessageDetail = merged
+            if let tid = merged.summary.threadId, !tid.isEmpty {
+                let threadItems = (try? await coreClient.listThreadMessages(threadId: tid)) ?? []
+                if !Task.isCancelled && selectedMessageId == id {
+                    selectedThreadMessages = threadItems
+                }
+            } else {
+                selectedThreadMessages = []
+            }
         } catch {
             AppLogger.ui.error("loadInitial failed: \(error.localizedDescription, privacy: .public)")
             errorMessage = FriendlyErrorTranslator.translate(error).summary
@@ -1139,6 +1148,14 @@ public final class InboxViewModel {
                 merged.extraction = ext
             }
             selectedMessageDetail = merged
+            if let tid = merged.summary.threadId, !tid.isEmpty {
+                let threadItems = (try? await coreClient.listThreadMessages(threadId: tid)) ?? []
+                if !Task.isCancelled && selectedMessageId == id {
+                    selectedThreadMessages = threadItems
+                }
+            } else {
+                selectedThreadMessages = []
+            }
         } catch {
             if !Task.isCancelled {
                 errorMessage = error.localizedDescription

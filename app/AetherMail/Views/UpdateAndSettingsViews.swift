@@ -232,6 +232,8 @@ struct SettingsView: View {
     @State private var renameDraft = ""
     @State private var accountPendingDelete: AccountConfig?
     @State private var notificationsEnabled: Bool = NotificationService.shared.notificationsEnabled
+    @State private var signatureEnabled: Bool = ReadingAndComposePreferences.shared.isSignatureEnabled
+    @State private var signatureText: String = ReadingAndComposePreferences.shared.signatureText
 
     var body: some View {
         TabView {
@@ -345,6 +347,21 @@ struct SettingsView: View {
                     .onChange(of: notificationsEnabled) { _, newValue in
                         NotificationService.shared.notificationsEnabled = newValue
                     }
+            }
+
+            Section("邮件签名") {
+                Toggle("写邮件与回复时自动附加签名", isOn: $signatureEnabled)
+                    .onChange(of: signatureEnabled) { _, newValue in
+                        ReadingAndComposePreferences.shared.isSignatureEnabled = newValue
+                    }
+                if signatureEnabled {
+                    TextEditor(text: $signatureText)
+                        .font(.caption)
+                        .frame(height: 64)
+                        .onChange(of: signatureText) { _, newValue in
+                            ReadingAndComposePreferences.shared.signatureText = newValue
+                        }
+                }
             }
         }
         .formStyle(.grouped)

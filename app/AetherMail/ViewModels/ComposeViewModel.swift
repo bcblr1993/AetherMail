@@ -76,6 +76,8 @@ public final class ComposeViewModel {
     public var selectedAccountId: String = ""
     public var toText: String = ""
     public var ccText: String = ""
+    public var bccText: String = ""
+    public var showBccField: Bool = false
     public var subject: String = ""
     public var bodyText: String = ""
     public var attachments: [ComposeAttachment] = []
@@ -90,6 +92,7 @@ public final class ComposeViewModel {
 
     private let coreClient: any CoreClientProtocol
     private let draftStorage: any DraftStorageProtocol
+    private let preferences: ReadingAndComposePreferences
     private let undoDelaySeconds: Int
     private let tickNanoseconds: UInt64
     private var undoTask: Task<Void, Never>?
@@ -97,11 +100,13 @@ public final class ComposeViewModel {
     public init(
         coreClient: any CoreClientProtocol,
         draftStorage: any DraftStorageProtocol = InMemoryDraftStorage(),
+        preferences: ReadingAndComposePreferences = .shared,
         undoDelaySeconds: Int = 5,
         tickNanoseconds: UInt64 = 1_000_000_000
     ) {
         self.coreClient = coreClient
         self.draftStorage = draftStorage
+        self.preferences = preferences
         self.undoDelaySeconds = undoDelaySeconds
         self.tickNanoseconds = tickNanoseconds
     }
@@ -114,8 +119,10 @@ public final class ComposeViewModel {
         }
         toText = ""
         ccText = ""
+        bccText = ""
+        showBccField = false
         subject = ""
-        bodyText = ""
+        bodyText = preferences.formattedSignatureSuffix() ?? ""
         attachments = []
         inReplyTo = nil
         references = []
@@ -168,7 +175,8 @@ public final class ComposeViewModel {
         inReplyTo = original.summary.messageIdHeader
         references = original.summary.messageIdHeader.map { [$0] } ?? []
         let bodySource = Self.quotedPlainText(from: original)
-        bodyText = "\n\n---\nOn \(original.summary.receivedAt.formatted()), \(original.summary.from.address) wrote:\n\(bodySource)"
+        let sig = preferences.formattedSignatureSuffix() ?? ""
+        bodyText = "\(sig)\n\n---\nOn \(original.summary.receivedAt.formatted()), \(original.summary.from.address) wrote:\n\(bodySource)"
     }
 
     public func openReplyAll(to original: MessageDetail, accounts: [AccountConfig]) {
@@ -199,7 +207,8 @@ public final class ComposeViewModel {
         inReplyTo = nil
         references = []
         let bodySource = Self.quotedPlainText(from: original)
-        bodyText = "\n\n--- Forwarded Message ---\nFrom: \(original.summary.from.address)\nSubject: \(origSubject)\n\n\(bodySource)"
+        let sig = preferences.formattedSignatureSuffix() ?? ""
+        bodyText = "\(sig)\n\n--- Forwarded Message ---\nFrom: \(original.summary.from.address)\nSubject: \(origSubject)\n\n\(bodySource)"
     }
 
     private static func quotedPlainText(from detail: MessageDetail) -> String {
@@ -231,13 +240,25 @@ public final class ComposeViewModel {
     public func updateDraft(
         to: String? = nil,
         cc: String? = nil,
+        bcc: String? = nil,
         subject: String? = nil,
         body: String? = nil
     ) {
         if let to { toText = to }
         if let cc { ccText = cc }
+        if let bcc { bccText = bcc }
         if let subject { self.subject = subject }
         if let body { bodyText = body }
+        isDraftDirty = true
+    }
+
+    public func insertSnippet(_ text: String) {
+        let trimmed = bodyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            bodyText = text + (preferences.formattedSignatureSuffix() ?? "")
+        } else {
+            bodyText = "\(text)\n\n\(bodyText)"
+        }
         isDraftDirty = true
     }
 
@@ -285,6 +306,10 @@ public final class ComposeViewModel {
         if ccRecipients.contains(where: { !EmailProviderDetector.isValidEmail($0.address) }) {
             return "请输入有效的抄送邮箱地址"
         }
+        let bccRecipients = parseAddresses(bccText)
+        if bccRecipients.contains(where: { !EmailProviderDetector.isValidEmail($0.address) }) {
+            return "请输入有效的密送邮箱地址"
+        }
         return nil
     }
 
@@ -308,7 +333,7 @@ public final class ComposeViewModel {
             accountId: accountId,
             to: parseAddresses(toText),
             cc: parseAddresses(ccText),
-            bcc: [],
+            bcc: parseAddresses(bccText),
             subject: subject,
             textBody: bodyText,
             htmlBody: nil,

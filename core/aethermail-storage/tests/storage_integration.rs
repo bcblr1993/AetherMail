@@ -867,7 +867,7 @@ fn st07_resync_refcount_invariance_delete_folder_cleanup_and_atomic_pending() {
 fn st08_v3_migration_consolidates_legacy_single_colon_folders_and_deduplicates_html() {
     let dir = TestDir::new("st08-v3-migration");
     let storage = StorageManager::open(dir.path()).expect("open storage");
-    assert_eq!(storage.schema_version().expect("schema v3"), 3);
+    assert!(storage.schema_version().expect("schema v3+") >= 3);
 
     let acc = make_account("acc-v3", "v3@example.com", ProviderKind::Gmail);
     storage.upsert_account(&acc).expect("upsert account");
@@ -920,7 +920,7 @@ fn st08_v3_migration_consolidates_legacy_single_colon_folders_and_deduplicates_h
 
     // Reopening runs V3 migration automatically.
     let migrated = StorageManager::open(dir.path()).expect("reopen with v3 migration");
-    assert_eq!(migrated.schema_version().expect("v3"), 3);
+    assert!(migrated.schema_version().expect("v3+") >= 3);
 
     let folders = migrated.list_folders("acc-v3").expect("list folders");
     assert_eq!(folders.len(), 1, "legacy single-colon folder must be merged away");
@@ -947,4 +947,60 @@ fn st08_v3_migration_consolidates_legacy_single_colon_folders_and_deduplicates_h
         )
         .expect("count double html");
     assert_eq!(non_null_both, 0, "messages must not store both html_body and sanitized_html_body");
+}
+
+#[test]
+fn st09_v4_migration_backfills_thread_ids_by_normalized_subject() {
+    let dir = TestDir::new("st09-v4-threads");
+    let storage = StorageManager::open(dir.path()).expect("open storage");
+    assert_eq!(storage.schema_version().expect("v4"), 4);
+
+    let acc = make_account("acc-th", "th@example.com", ProviderKind::QQ);
+    let fld = make_folder("acc-th::INBOX", "acc-th", "INBOX", FolderRole::Inbox);
+    storage.upsert_account(&acc).expect("acc");
+    storage.upsert_folder(&fld).expect("fld");
+    drop(storage);
+
+    {
+        let conn = Connection::open(dir.path().join("aethermail.db")).expect("raw");
+        conn.execute("DELETE FROM schema_migrations WHERE version = 4", [])
+            .expect("rollback v4 marker");
+        for (id, subj, ts) in [
+            ("th-m1", "Q4 Roadmap Review", 1700000001000i64),
+            ("th-m2", "Re: Q4 Roadmap Review", 1700000002000i64),
+            ("th-m3", "回复：Q4 Roadmap Review", 1700000003000i64),
+            ("th-other", "Separate Topic", 1700000004000i64),
+        ] {
+            conn.execute(
+                "INSERT INTO messages (
+                    id, account_id, folder_id, thread_id, remote_id, subject, from_address, to_json, cc_json,
+                    bcc_json, reply_to_json, snippet, received_at_ms, is_read, is_starred,
+                    has_attachments, category, labels_json, tracking_pixels_stripped,
+                    raw_blake3_hash, headers_json
+                ) VALUES (
+                    ?1, 'acc-th', 'acc-th::INBOX', NULL, ?1, ?2, 'a@b.com', '[]', '[]',
+                    '[]', '[]', 'snip', ?3, 0, 0,
+                    0, 'normal', '[]', 0,
+                    'hash0', '[]'
+                )",
+                rusqlite::params![id, subj, ts],
+            )
+            .expect("insert");
+        }
+    }
+
+    let migrated = StorageManager::open(dir.path()).expect("reopen v4");
+    assert_eq!(migrated.schema_version().expect("v4"), 4);
+    let m1 = migrated.get_message("th-m1").expect("m1");
+    let m2 = migrated.get_message("th-m2").expect("m2");
+    let m3 = migrated.get_message("th-m3").expect("m3");
+    let other = migrated.get_message("th-other").expect("other");
+
+    let tid = m1.summary.thread_id.expect("m1 thread_id");
+    assert_eq!(m2.summary.thread_id.as_deref(), Some(tid.as_str()));
+    assert_eq!(m3.summary.thread_id.as_deref(), Some(tid.as_str()));
+    assert_ne!(other.summary.thread_id.as_deref(), Some(tid.as_str()));
+
+    let thread_msgs = migrated.list_thread_messages(&tid).expect("list thread");
+    assert_eq!(thread_msgs.len(), 3);
 }

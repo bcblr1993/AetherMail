@@ -269,6 +269,9 @@ impl CoreRuntime {
             RpcCommand::ListMessages { query } => {
                 to_json_value(self.inner.storage.list_messages(&query)?)
             }
+            RpcCommand::ListThreadMessages { thread_id } => {
+                to_json_value(self.inner.storage.list_thread_messages(&thread_id)?)
+            }
             RpcCommand::GetMessage { message_id } => {
                 to_json_value(self.inner.storage.get_message(&message_id)?)
             }
@@ -1593,12 +1596,38 @@ impl CoreRuntimeInner {
             )
         };
 
+        let resolved_thread_id = fetched.thread_id.clone().or_else(|| {
+            let root_ref = headers
+                .iter()
+                .find(|h| h.name.eq_ignore_ascii_case("References"))
+                .and_then(|h| h.value.split_whitespace().next())
+                .or_else(|| {
+                    headers
+                        .iter()
+                        .find(|h| h.name.eq_ignore_ascii_case("In-Reply-To"))
+                        .and_then(|h| h.value.split_whitespace().next())
+                })
+                .map(|tok| tok.trim_matches(|c| c == '<' || c == '>' || c == ' '))
+                .filter(|s| !s.is_empty());
+
+            if let Some(ref_id) = root_ref {
+                let hash = blake3::hash(format!("{account_id}::ref::{ref_id}").as_bytes()).to_hex();
+                Some(format!("th:{account_id}:{}", &hash[..16]))
+            } else {
+                Some(aethermail_storage::derive_thread_id(
+                    account_id,
+                    &subject,
+                    &message_id,
+                ))
+            }
+        });
+
         let mut detail = MessageDetail {
             summary: MessageSummary {
                 id: message_id.clone(),
                 account_id: account_id.to_string(),
                 folder_id: folder_id.to_string(),
-                thread_id: fetched.thread_id.clone(),
+                thread_id: resolved_thread_id,
                 remote_id: fetched.remote_id.clone(),
                 uid: fetched.uid,
                 message_id_header,

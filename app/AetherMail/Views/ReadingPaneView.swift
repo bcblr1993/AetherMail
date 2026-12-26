@@ -13,14 +13,21 @@ struct ReadingPaneView: View {
     let onForward: (MessageDetail) -> Void
     let onOpenAddAccount: () -> Void
     let onLoadDemoData: () -> Void
+    var readingZoomScale: Double = 1.0
+    var onZoomIn: () -> Void = {}
+    var onZoomOut: () -> Void = {}
+    var onZoomReset: () -> Void = {}
 
     @State private var blockRemoteImages = false
+    @State private var forceLightCanvas = false
+    @State private var showThreadList = false
     @State private var quickReplyText = ""
     @State private var isSendingQuickReply = false
     @State private var webContentHeight: CGFloat = 320
     @State private var inlineAttachments: [InlineAttachmentPayload] = []
     @State private var cachedTrackingStrippedCount: Int = 0
     @State private var pendingUnsubscribe: UnsubscribeInfo?
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         VStack(spacing: 0) {
@@ -36,6 +43,10 @@ struct ReadingPaneView: View {
                                 .id("reading-pane-top")
 
                             VStack(alignment: .leading, spacing: 18) {
+                                if inboxVM.selectedThreadMessages.count > 1 {
+                                    threadConversationStrip(currentId: detail.summary.id)
+                                }
+
                                 headerBlock(detail: detail)
 
                                 if let extraction = detail.extraction ?? inboxVM.extractionsByMessageId[detail.summary.id] {
@@ -62,6 +73,7 @@ struct ReadingPaneView: View {
                     .onChange(of: detail.summary.id) { _, _ in
                         webContentHeight = 320
                         inlineAttachments = []
+                        forceLightCanvas = false
                         scrollProxy.scrollTo("reading-pane-top", anchor: .top)
                     }
                     .task(id: "\(detail.summary.id)-\(blockRemoteImages)") {
@@ -182,6 +194,18 @@ struct ReadingPaneView: View {
                 }
                 Divider()
                 Toggle("屏蔽远程图片", isOn: $blockRemoteImages)
+                if colorScheme == .dark && (detail.sanitizedHtmlBody ?? detail.htmlBody)?.isEmpty == false {
+                    Toggle("原色查看（浅色画布）", isOn: $forceLightCanvas)
+                }
+                Menu("文字大小 (\(Int((readingZoomScale * 100).rounded()))%)") {
+                    Button("放大 (⌘+)", action: onZoomIn)
+                    Button("缩小 (⌘-)", action: onZoomOut)
+                    Button("恢复默认 (⌘0)", action: onZoomReset)
+                }
+                Divider()
+                Button("导出邮件…") {
+                    exportMessage(detail)
+                }
                 if strippedTotal > 0 {
                     Divider()
                     Text("已自动拦截 \(strippedTotal) 个追踪像素")
@@ -288,6 +312,108 @@ struct ReadingPaneView: View {
     }
 
     @ViewBuilder
+    private func threadConversationStrip(currentId: String) -> some View {
+        let items = inboxVM.selectedThreadMessages
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    showThreadList.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "bubble.left.and.bubble.right")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("同一会话 · 共 \(items.count) 封")
+                        .font(.caption.weight(.medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Image(systemName: showThreadList ? "chevron.up" : "chevron.down")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if showThreadList {
+                VStack(spacing: 2) {
+                    ForEach(items) { msg in
+                        let isCurrent = msg.id == currentId
+                        Button {
+                            if !isCurrent {
+                                Task { await inboxVM.jumpToMessage(id: msg.id) }
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(isCurrent ? Color.accentColor : Color.clear)
+                                    .frame(width: 5, height: 5)
+                                Text(msg.from.name ?? msg.from.address)
+                                    .font(.caption.weight(isCurrent ? .semibold : .regular))
+                                    .lineLimit(1)
+                                Text(msg.snippet)
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Text(relativeTimestamp(msg.receivedAt))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(
+                                isCurrent ? AetherPalette.activeSurface : Color.clear,
+                                in: RoundedRectangle(cornerRadius: AetherRadius.xs, style: .continuous)
+                            )
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(AetherPalette.subtleSurface, in: RoundedRectangle(cornerRadius: AetherRadius.md, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: AetherRadius.md, style: .continuous)
+                .stroke(AetherPalette.hairline, lineWidth: 0.5)
+        )
+    }
+
+    private func exportMessage(_ detail: MessageDetail) {
+        let panel = NSSavePanel()
+        let rawName = detail.summary.subject
+            .replacingOccurrences(of: "/", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseName = rawName.isEmpty ? "email" : String(rawName.prefix(48))
+        let hasHTML = !(detail.sanitizedHtmlBody ?? detail.htmlBody ?? "").isEmpty
+        panel.nameFieldStringValue = "\(baseName).\(hasHTML ? "html" : "txt")"
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let dest = panel.url {
+            let content: String
+            if hasHTML, let html = detail.sanitizedHtmlBody ?? detail.htmlBody {
+                content = SafeHTMLWebView.wrapDocument(
+                    sanitizer.sanitize(html, blockRemoteImages: blockRemoteImages).html,
+                    isDark: false,
+                    blockRemoteImages: blockRemoteImages,
+                    zoomScale: CGFloat(readingZoomScale)
+                )
+            } else {
+                content = "Subject: \(detail.summary.subject)\nFrom: \(detail.summary.from.address)\nDate: \(detail.summary.receivedAt.formatted())\n\n\(detail.textBody ?? detail.summary.snippet)"
+            }
+            do {
+                try content.write(to: dest, atomically: true, encoding: .utf8)
+                inboxVM.toastMessage = "已导出邮件"
+            } catch {
+                inboxVM.errorMessage = "导出失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    @ViewBuilder
     private func bodyContainer(detail: MessageDetail) -> some View {
         if let html = detail.sanitizedHtmlBody ?? detail.htmlBody, !html.isEmpty {
             SafeHTMLWebView(
@@ -295,12 +421,19 @@ struct ReadingPaneView: View {
                 blockRemoteImages: blockRemoteImages,
                 sanitizer: sanitizer,
                 inlineAttachments: inlineAttachments,
+                zoomScale: CGFloat(readingZoomScale),
+                forceLightCanvas: forceLightCanvas,
                 contentHeight: $webContentHeight
             )
             .frame(height: webContentHeight)
+            .padding(forceLightCanvas ? 16 : 0)
+            .background(
+                forceLightCanvas ? Color.white : Color.clear,
+                in: RoundedRectangle(cornerRadius: AetherRadius.md, style: .continuous)
+            )
         } else {
             Text(detail.textBody ?? detail.summary.snippet)
-                .font(.body)
+                .font(.system(size: 13.5 * readingZoomScale))
                 .lineSpacing(4)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)

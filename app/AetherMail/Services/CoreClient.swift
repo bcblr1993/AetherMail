@@ -10,6 +10,7 @@ public enum RpcCommand: Equatable, Sendable {
     case deleteAccount(accountId: String)
     case listFolders(accountId: String)
     case listMessages(query: ListMessagesQuery)
+    case listThreadMessages(threadId: String)
     case getMessage(messageId: String)
     case mutateMessages(messageIds: [String], mutation: MessageMutation)
     case getAttachmentBytes(attachmentId: String)
@@ -52,6 +53,7 @@ private struct EncodedRpcRequest: Encodable {
     private enum AccountParamsKeys: String, CodingKey { case account }
     private enum AccountIdParamsKeys: String, CodingKey { case accountId = "account_id" }
     private enum QueryParamsKeys: String, CodingKey { case query }
+    private enum ThreadIdParamsKeys: String, CodingKey { case threadId = "thread_id" }
     private enum MessageIdParamsKeys: String, CodingKey { case messageId = "message_id" }
     private enum MutateParamsKeys: String, CodingKey { case messageIds = "message_ids", mutation }
     private enum AttachmentIdParamsKeys: String, CodingKey { case attachmentId = "attachment_id" }
@@ -105,6 +107,10 @@ private struct EncodedRpcRequest: Encodable {
             try container.encode("list_messages", forKey: .method)
             var p = container.nestedContainer(keyedBy: QueryParamsKeys.self, forKey: .params)
             try p.encode(query, forKey: .query)
+        case let .listThreadMessages(threadId):
+            try container.encode("list_thread_messages", forKey: .method)
+            var p = container.nestedContainer(keyedBy: ThreadIdParamsKeys.self, forKey: .params)
+            try p.encode(threadId, forKey: .threadId)
         case let .getMessage(messageId):
             try container.encode("get_message", forKey: .method)
             var p = container.nestedContainer(keyedBy: MessageIdParamsKeys.self, forKey: .params)
@@ -239,6 +245,7 @@ public protocol CoreClientProtocol: Sendable {
     func deleteAccount(accountId: String) async throws
     func listFolders(accountId: String) async throws -> [Folder]
     func listMessages(_ query: ListMessagesQuery) async throws -> MessagePage
+    func listThreadMessages(threadId: String) async throws -> [MessageSummary]
     func getMessage(messageId: String) async throws -> MessageDetail
     func mutateMessages(messageIds: [String], mutation: MessageMutation) async throws
     func toggleStar(messageId: String, starred: Bool) async throws
@@ -279,6 +286,10 @@ public extension CoreClientProtocol {
                 task.cancel()
             }
         }
+    }
+
+    func listThreadMessages(threadId: String) async throws -> [MessageSummary] {
+        []
     }
 
     func flushPendingMutations(accountId: String, credentials: CredentialPayload) async throws -> FlushMutationsResult {
@@ -414,6 +425,7 @@ public final class AetherCoreClient: CoreClientProtocol, Sendable {
              .deleteAccount,
              .listFolders,
              .listMessages,
+             .listThreadMessages,
              .getMessage,
              .mutateMessages,
              .getAttachmentBytes,
@@ -514,6 +526,10 @@ public final class AetherCoreClient: CoreClientProtocol, Sendable {
 
     public func listMessages(_ query: ListMessagesQuery) async throws -> MessagePage {
         try await invoke(.listMessages(query: query), as: MessagePage.self)
+    }
+
+    public func listThreadMessages(threadId: String) async throws -> [MessageSummary] {
+        try await invoke(.listThreadMessages(threadId: threadId), as: [MessageSummary].self)
     }
 
     public func getMessage(messageId: String) async throws -> MessageDetail {

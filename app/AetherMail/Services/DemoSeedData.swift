@@ -451,6 +451,12 @@ public actor DemoCoreClient: CoreClientProtocol {
         return MessagePage(items: filtered, nextCursor: nil, totalEstimate: UInt64(filtered.count))
     }
 
+    public func listThreadMessages(threadId: String) async throws -> [MessageSummary] {
+        messages
+            .filter { $0.threadId == threadId }
+            .sorted { $0.receivedAt < $1.receivedAt }
+    }
+
     public func getMessage(messageId: String) async throws -> MessageDetail {
         guard let msg = messages.first(where: { $0.id == messageId }) else {
             throw CoreClientError.rpcError(RpcError(code: .notFound, message: "Message not found", retryable: false))

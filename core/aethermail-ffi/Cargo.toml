@@ -15,6 +15,7 @@ aethermail-storage.workspace = true
 aethermail-sync.workspace = true
 aethermail-types.workspace = true
 base64.workspace = true
+blake3.workspace = true
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true

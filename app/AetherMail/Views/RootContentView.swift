@@ -33,6 +33,20 @@ public final class AppController {
     public var rulesVM: RulesViewModel
     public var composeVM: ComposeViewModel
     public var showAddAccountModal: Bool = false
+    public var showShortcutsModal: Bool = false
+    public var readingZoomScale: Double = ReadingAndComposePreferences.shared.readingZoomScale {
+        didSet {
+            let clamped = ReadingAndComposePreferences.clampZoom(readingZoomScale)
+            if abs(clamped - readingZoomScale) > 0.001 {
+                readingZoomScale = clamped
+            }
+            ReadingAndComposePreferences.shared.readingZoomScale = clamped
+        }
+    }
+
+    public func zoomInReading() { readingZoomScale = ReadingAndComposePreferences.clampZoom(readingZoomScale + 0.1) }
+    public func zoomOutReading() { readingZoomScale = ReadingAndComposePreferences.clampZoom(readingZoomScale - 0.1) }
+    public func resetReadingZoom() { readingZoomScale = 1.0 }
 
     private let draftStorage: FileDraftStorage
     private var eventLoopTask: Task<Void, Never>?
@@ -597,7 +611,11 @@ struct RootContentView: View {
                                 controller.composeVM.openForward(original: detail, accounts: controller.inboxVM.accounts)
                             },
                             onOpenAddAccount: { controller.showAddAccountModal = true },
-                            onLoadDemoData: { Task { await controller.switchToDemoMode() } }
+                            onLoadDemoData: { Task { await controller.switchToDemoMode() } },
+                            readingZoomScale: controller.readingZoomScale,
+                            onZoomIn: { controller.zoomInReading() },
+                            onZoomOut: { controller.zoomOutReading() },
+                            onZoomReset: { controller.resetReadingZoom() }
                         )
                         .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
                     }
@@ -650,6 +668,12 @@ struct RootContentView: View {
             if controller.updater.isPresented {
                 ModalBackdrop(onDismiss: { controller.updater.isPresented = false }) {
                     UpdateModalView(updater: controller.updater)
+                }
+            }
+
+            if controller.showShortcutsModal {
+                ModalBackdrop(onDismiss: { controller.showShortcutsModal = false }) {
+                    KeyboardShortcutsModalView(onClose: { controller.showShortcutsModal = false })
                 }
             }
 
@@ -884,6 +908,10 @@ struct RootContentView: View {
                     controller.updater.isPresented = false
                     return nil
                 }
+                if controller.showShortcutsModal {
+                    controller.showShortcutsModal = false
+                    return nil
+                }
                 if controller.inboxVM.selectedMessageIds.count > 1 {
                     controller.inboxVM.clearMultiSelection()
                     return nil
@@ -891,7 +919,7 @@ struct RootContentView: View {
                 return event
             }
 
-            if controller.searchVM.isPresented || controller.composeVM.isPresented || controller.showAddAccountModal || controller.updater.isPresented {
+            if controller.searchVM.isPresented || controller.composeVM.isPresented || controller.showAddAccountModal || controller.updater.isPresented || controller.showShortcutsModal {
                 return event
             }
             if controller.inboxVM.selectedView == .rules {
@@ -915,6 +943,22 @@ struct RootContentView: View {
                     controller.inboxVM.selectAllFiltered()
                     return nil
                 }
+                if key == "=" || key == "+" {
+                    controller.zoomInReading()
+                    return nil
+                }
+                if key == "-" {
+                    controller.zoomOutReading()
+                    return nil
+                }
+                if key == "0" {
+                    controller.resetReadingZoom()
+                    return nil
+                }
+                if key == "/" {
+                    controller.showShortcutsModal = true
+                    return nil
+                }
                 if (event.keyCode == 51 || event.keyCode == 117), !isTypingInText {
                     Task { await controller.inboxVM.moveSelectedToTrash() }
                     return nil
@@ -930,7 +974,12 @@ struct RootContentView: View {
                 return event
             }
 
-            guard !isTypingInText, flags.isEmpty else { return event }
+            guard !isTypingInText else { return event }
+            if event.characters == "?" {
+                controller.showShortcutsModal = true
+                return nil
+            }
+            guard flags.isEmpty else { return event }
 
             if event.keyCode == 125 {
                 controller.inboxVM.moveSelectionNext()
@@ -1000,11 +1049,11 @@ struct RootContentView: View {
         controller.showAddAccountModal = false
 
         controller.updater.state = .available(AppcastManifest(
-            version: "1.7.1",
-            build: 12,
-            releaseDate: "2026-12-27T12:00:00Z",
-            notesMarkdown: "- 邮件列表支持多选批量操作（⌘/⇧/⌘A）、悬停快捷按钮与列表全部已读\n- 归档与删除支持即时撤销（⌘Z），订阅邮件支持一键安全退订",
-            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v1.7.1/AetherMail-1.7.1-arm64.zip",
+            version: "1.8.1",
+            build: 13,
+            releaseDate: "2026-12-28T12:00:00Z",
+            notesMarkdown: "- IMAP 会话线程聚合与历史回填，阅读页支持同会话一键切换\n- 支持阅读文字缩放（⌘+/⌘-/⌘0）、暗色下原色查看、邮件导出、自动签名与密送 Bcc",
+            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v1.8.1/AetherMail-1.8.1-arm64.zip",
             sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             sizeBytes: 17_400_000,
             minMacos: "15.0"

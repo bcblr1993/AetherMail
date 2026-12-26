@@ -55,13 +55,34 @@ struct ComposeModalView: View {
                 HairlineDivider(insetLeading: 18, insetTrailing: 18)
 
                 composeFieldRow(label: "抄送") {
-                    TextField("可选，逗号分隔", text: Binding(
-                        get: { composeVM.ccText },
-                        set: { composeVM.updateDraft(cc: $0) }
-                    ))
-                    .textFieldStyle(.plain)
+                    HStack {
+                        TextField("可选，逗号分隔", text: Binding(
+                            get: { composeVM.ccText },
+                            set: { composeVM.updateDraft(cc: $0) }
+                        ))
+                        .textFieldStyle(.plain)
+                        if !composeVM.showBccField {
+                            Button("密送") {
+                                composeVM.showBccField = true
+                            }
+                            .buttonStyle(.plain)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        }
+                    }
                 }
                 HairlineDivider(insetLeading: 18, insetTrailing: 18)
+
+                if composeVM.showBccField {
+                    composeFieldRow(label: "密送") {
+                        TextField("可选，逗号分隔", text: Binding(
+                            get: { composeVM.bccText },
+                            set: { composeVM.updateDraft(bcc: $0) }
+                        ))
+                        .textFieldStyle(.plain)
+                    }
+                    HairlineDivider(insetLeading: 18, insetTrailing: 18)
+                }
 
                 composeFieldRow(label: "主题") {
                     TextField("输入主题…", text: Binding(
@@ -135,6 +156,22 @@ struct ComposeModalView: View {
                 }
                 .buttonStyle(.borderless)
                 .help("添加附件")
+
+                Menu {
+                    ForEach(ReadingAndComposePreferences.defaultSnippets, id: \.title) { snippet in
+                        Button(snippet.title) {
+                            composeVM.insertSnippet(snippet.body)
+                        }
+                    }
+                } label: {
+                    Image(systemName: "text.insert")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("插入常用回复模板")
 
                 if composeVM.lastDraftSavedAt != nil {
                     Text("草稿已保存")

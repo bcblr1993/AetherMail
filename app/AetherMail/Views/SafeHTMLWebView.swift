@@ -47,6 +47,8 @@ struct SafeHTMLWebView: NSViewRepresentable {
     let blockRemoteImages: Bool
     let sanitizer: HTMLSanitizer
     var inlineAttachments: [InlineAttachmentPayload] = []
+    var zoomScale: CGFloat = 1.0
+    var forceLightCanvas: Bool = false
     @Binding var contentHeight: CGFloat
     @Environment(\.colorScheme) private var colorScheme
 
@@ -74,22 +76,24 @@ struct SafeHTMLWebView: NSViewRepresentable {
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
-        let isDark = colorScheme == .dark
+        let isDark = (colorScheme == .dark) && !forceLightCanvas
         let coord = context.coordinator
         if coord.lastRawHTML == html,
            coord.lastBlockRemoteImages == blockRemoteImages,
            coord.lastInlineAttachments == inlineAttachments,
-           coord.lastIsDark == isDark {
+           coord.lastIsDark == isDark,
+           abs(coord.lastZoomScale - zoomScale) < 0.005 {
             return
         }
         coord.lastRawHTML = html
         coord.lastBlockRemoteImages = blockRemoteImages
         coord.lastInlineAttachments = inlineAttachments
         coord.lastIsDark = isDark
+        coord.lastZoomScale = zoomScale
 
         let sanitized = sanitizer.sanitize(html, blockRemoteImages: blockRemoteImages)
         let resolvedHTML = sanitizer.resolveInlineCIDs(in: sanitized.html, attachments: inlineAttachments)
-        let wrapped = Self.wrapDocument(resolvedHTML, isDark: isDark, blockRemoteImages: blockRemoteImages)
+        let wrapped = Self.wrapDocument(resolvedHTML, isDark: isDark, blockRemoteImages: blockRemoteImages, zoomScale: zoomScale)
         if coord.lastLoadedHTML != wrapped {
             coord.lastLoadedHTML = wrapped
             if let forwarding = webView as? ScrollForwardingWKWebView {
@@ -99,12 +103,13 @@ struct SafeHTMLWebView: NSViewRepresentable {
         }
     }
 
-    static func wrapDocument(_ bodyHTML: String, isDark: Bool, blockRemoteImages: Bool) -> String {
+    static func wrapDocument(_ bodyHTML: String, isDark: Bool, blockRemoteImages: Bool, zoomScale: CGFloat = 1.0) -> String {
         let textColor = isDark ? "#E5E7EB" : "#111827"
         let mutedColor = isDark ? "#9CA3AF" : "#6B7280"
         let borderColor = isDark ? "rgba(255,255,255,0.12)" : "rgba(0,0,0,0.1)"
         let linkColor = isDark ? "#60A5FA" : "#2563EB"
         let imgPolicy = blockRemoteImages ? "cid: data:" : "cid: https: http: data:"
+        let fontPx = String(format: "%.1f", 13.5 * Double(zoomScale))
         return """
         <!doctype html>
         <html>
@@ -122,7 +127,7 @@ struct SafeHTMLWebView: NSViewRepresentable {
               overflow-y: hidden;
               overflow-x: auto;
               font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
-              font-size: 13.5px;
+              font-size: \(fontPx)px;
               line-height: 1.65;
               color: \(textColor);
               background: transparent;
@@ -181,6 +186,7 @@ struct SafeHTMLWebView: NSViewRepresentable {
         var lastBlockRemoteImages: Bool?
         var lastInlineAttachments: [InlineAttachmentPayload]?
         var lastIsDark: Bool = false
+        var lastZoomScale: CGFloat = 1.0
         private var pendingMeasureTask: Task<Void, Never>?
         private var resizeMeasureTask: Task<Void, Never>?
 
