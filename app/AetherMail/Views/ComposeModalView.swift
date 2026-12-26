@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 struct ComposeModalView: View {
     @Bindable var composeVM: ComposeViewModel
     let keychainStore: any KeychainStoreProtocol
+    @State private var isDropTargeted = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -212,6 +213,56 @@ struct ComposeModalView: View {
             .padding(.vertical, 12)
         }
         .frame(width: 580)
+        .overlay {
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: AetherRadius.xl, style: .continuous)
+                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                    .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: AetherRadius.xl, style: .continuous))
+                    .overlay {
+                        Label("松开鼠标添加附件", systemImage: "paperclip.circle.fill")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(.regularMaterial, in: Capsule())
+                    }
+                    .allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            handleDroppedFileProviders(providers)
+        }
+    }
+
+    private func handleDroppedFileProviders(_ providers: [NSItemProvider]) -> Bool {
+        var accepted = false
+        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            accepted = true
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                let url: URL?
+                if let data = item as? Data {
+                    url = URL(dataRepresentation: data, relativeTo: nil)
+                } else if let direct = item as? URL {
+                    url = direct
+                } else if let nsurl = item as? NSURL {
+                    url = nsurl as URL
+                } else {
+                    url = nil
+                }
+                guard let fileURL = url, fileURL.isFileURL else { return }
+                var isDir: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: fileURL.path, isDirectory: &isDir), !isDir.boolValue,
+                      let data = try? Data(contentsOf: fileURL) else {
+                    return
+                }
+                let mime = UTType(filenameExtension: fileURL.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+                let filename = fileURL.lastPathComponent
+                Task { @MainActor in
+                    composeVM.addAttachment(filename: filename, contentType: mime, data: data)
+                }
+            }
+        }
+        return accepted
     }
 
     private func composeFieldRow<Content: View>(label: String, @ViewBuilder content: () -> Content) -> some View {

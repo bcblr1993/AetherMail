@@ -243,6 +243,8 @@ struct SettingsView: View {
     @State private var vaultActionFeedback: String?
     @State private var newVipInput = ""
     @State private var notificationAuthStatus: UNAuthorizationStatus = .notDetermined
+    @State private var isDefaultMailClient = false
+    @State private var defaultMailFeedback: String?
 
     var body: some View {
         TabView {
@@ -265,6 +267,7 @@ struct SettingsView: View {
         .preferredColorScheme(controller.appearanceMode.colorScheme)
         .onAppear {
             controller.launchAtLogin.refreshStatus()
+            isDefaultMailClient = DefaultMailAppService.isDefaultMailClient()
             Task { notificationAuthStatus = await NotificationService.shared.authorizationStatus() }
         }
         .alert("重命名邮箱", isPresented: Binding(
@@ -379,6 +382,31 @@ struct SettingsView: View {
                     get: { controller.launchAtLogin.keepRunningInMenuBarOnClose },
                     set: { controller.launchAtLogin.keepRunningInMenuBarOnClose = $0 }
                 ))
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("默认邮件客户端（mailto:）")
+                            .font(.callout)
+                        Text(defaultMailFeedback ?? "支持点击网页邮箱链接及 aethermail:// 快捷指令直达")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    Spacer()
+                    if isDefaultMailClient {
+                        Text("已设为默认")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.green)
+                    } else {
+                        Button("设为默认") {
+                            Task {
+                                let err = await DefaultMailAppService.setAsDefaultMailClient()
+                                isDefaultMailClient = DefaultMailAppService.isDefaultMailClient()
+                                defaultMailFeedback = err ?? (isDefaultMailClient ? "已成功设为 macOS 默认邮件客户端" : nil)
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+                }
             }
 
             Section("智能推送与免打扰") {

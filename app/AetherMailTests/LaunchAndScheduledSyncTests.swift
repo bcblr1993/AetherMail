@@ -430,6 +430,9 @@ final class LaunchAndScheduledSyncTests: XCTestCase {
         XCTAssertEqual(secondAutoReport.syncedCount, 2)
         XCTAssertEqual(secondAutoReport.skippedCount, 1)
 
+        // Allow cancelled hung task defer to release in-flight slot cleanly
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
         // Manual retry overrides backoff
         let manualReport = await scheduler.runSyncCycle(
             accounts: accounts,

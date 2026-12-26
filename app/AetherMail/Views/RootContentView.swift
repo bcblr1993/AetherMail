@@ -428,6 +428,31 @@ public final class AppController {
         return (restoredAccounts, restoredRules, payload.snoozes.count)
     }
 
+    public func handleIncomingURL(_ url: URL) async {
+        guard let action = MailURLRouter.parse(url) else { return }
+        switch action {
+        case let .compose(to, cc, bcc, subject, body):
+            composeVM.openPrefilled(
+                accounts: inboxVM.accounts,
+                to: to,
+                cc: cc,
+                bcc: bcc,
+                subject: subject,
+                body: body
+            )
+        case let .search(query):
+            searchVM.open()
+            if !query.isEmpty {
+                searchVM.query = query
+                await searchVM.executeSearchNow()
+            }
+        case let .openMessage(messageId):
+            await inboxVM.jumpToMessage(id: messageId)
+        case .syncAll:
+            await syncNow()
+        }
+    }
+
     public func switchToDemoMode() async {
         syncScheduler.stop()
         backfillTask?.cancel()
@@ -1425,13 +1450,13 @@ struct RootContentView: View {
         controller.showAddAccountModal = false
 
         controller.updater.state = .available(AppcastManifest(
-            version: "2.2.1",
-            build: 17,
-            releaseDate: "2027-01-02T12:00:00Z",
-            notesMarkdown: "- 智能推送全面升级：支持 VIP 发件人优先提醒、免打扰时段（验证码/VIP 可穿透）、防刷屏批量汇总与会话静音\n- 通知中心新增一键「标为已读 / 归档 / 1 小时后提醒」，菜单栏新增最近未读快览与一键免打扰",
-            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v2.2.1/AetherMail-2.2.1-arm64.zip",
+            version: "2.3.1",
+            build: 18,
+            releaseDate: "2027-01-05T12:00:00Z",
+            notesMarkdown: "- 完整注册 macOS 默认邮件客户端（mailto:）与 aethermail:// 深度链接，一键对接浏览器、Raycast 与快捷指令\n- 写信弹窗支持原生拖拽文件添加附件，新增 Dock 图标右键快捷菜单与完整顶部原生菜单栏命令",
+            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v2.3.1/AetherMail-2.3.1-arm64.zip",
             sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-            sizeBytes: 17_900_000,
+            sizeBytes: 18_000_000,
             minMacos: "15.0"
         ))
         controller.updater.isPresented = true

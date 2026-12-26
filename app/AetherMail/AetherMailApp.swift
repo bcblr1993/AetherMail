@@ -39,6 +39,59 @@ final class AetherMailAppDelegate: NSObject, NSApplicationDelegate {
         !controller.launchAtLogin.keepRunningInMenuBarOnClose
     }
 
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let url = urls.first else { return }
+        ensureMainWindowVisible()
+        Task { @MainActor in
+            await controller.handleIncomingURL(url)
+        }
+    }
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let menu = NSMenu()
+        let composeItem = NSMenuItem(title: "写新邮件", action: #selector(dockComposeAction), keyEquivalent: "")
+        composeItem.target = self
+        menu.addItem(composeItem)
+
+        let syncItem = NSMenuItem(title: "立即同步全部邮箱", action: #selector(dockSyncAction), keyEquivalent: "")
+        syncItem.target = self
+        menu.addItem(syncItem)
+
+        let searchItem = NSMenuItem(title: "极速全文搜索…", action: #selector(dockSearchAction), keyEquivalent: "")
+        searchItem.target = self
+        menu.addItem(searchItem)
+
+        menu.addItem(.separator())
+
+        let dndItem = NSMenuItem(title: "临时免打扰", action: #selector(dockToggleDndAction), keyEquivalent: "")
+        dndItem.target = self
+        dndItem.state = controller.pushPrefs.manualTemporaryDND ? .on : .off
+        menu.addItem(dndItem)
+        return menu
+    }
+
+    @objc private func dockComposeAction() {
+        ensureMainWindowVisible()
+        Task { @MainActor in
+            await controller.composeVM.openRestoringDraft(accounts: controller.inboxVM.accounts)
+        }
+    }
+
+    @objc private func dockSyncAction() {
+        Task { @MainActor in
+            await controller.syncNow()
+        }
+    }
+
+    @objc private func dockSearchAction() {
+        ensureMainWindowVisible()
+        controller.searchVM.open()
+    }
+
+    @objc private func dockToggleDndAction() {
+        controller.pushPrefs.manualTemporaryDND.toggle()
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
             ensureMainWindowVisible()
@@ -107,6 +160,31 @@ struct AetherMailApp: App {
                 Button("添加邮箱账号…") {
                     appDelegate.controller.showAddAccountModal = true
                 }
+
+                Divider()
+
+                Button("极速全文搜索…") {
+                    appDelegate.controller.searchVM.open()
+                }
+                .keyboardShortcut("k", modifiers: .command)
+
+                Button("在当前邮件正文中查找") {
+                    if appDelegate.controller.inboxVM.selectedMessageDetail != nil {
+                        appDelegate.controller.showInMailFindBar = true
+                    }
+                }
+                .keyboardShortcut("f", modifiers: .command)
+
+                Divider()
+
+                Button("立即加密同步配置到 iCloud") {
+                    _ = appDelegate.controller.backupConfigToICloud()
+                }
+
+                Button("键盘快捷键指南") {
+                    appDelegate.controller.showShortcutsModal = true
+                }
+                .keyboardShortcut("/", modifiers: .command)
             }
         }
 

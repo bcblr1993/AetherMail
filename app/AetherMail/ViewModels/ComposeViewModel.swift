@@ -134,6 +134,29 @@ public final class ComposeViewModel {
         isPresented = true
     }
 
+    public func openPrefilled(
+        accounts: [AccountConfig],
+        to: String,
+        cc: String = "",
+        bcc: String = "",
+        subject: String = "",
+        body: String = ""
+    ) {
+        open(accounts: accounts)
+        toText = to
+        ccText = cc
+        bccText = bcc
+        showBccField = !bcc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        self.subject = subject
+        let sig = preferences.formattedSignatureSuffix() ?? ""
+        if body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            bodyText = sig
+        } else {
+            bodyText = body + sig
+        }
+        isDraftDirty = !to.isEmpty || !subject.isEmpty || !body.isEmpty
+    }
+
     public func openRestoringDraft(accounts: [AccountConfig]) async {
         open(accounts: accounts)
         if let saved = await draftStorage.loadDraft(),
