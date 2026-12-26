@@ -830,18 +830,27 @@ struct RootContentView: View {
             }
 
             if let toast = controller.inboxVM.toastMessage ?? controller.rulesVM.toastMessage {
-                HStack(spacing: 8) {
-                    Circle().fill(.green).frame(width: 7, height: 7)
+                let canUndo = controller.inboxVM.pendingUndoAction != nil && controller.inboxVM.toastMessage == toast
+                HStack(spacing: 10) {
+                    Circle().fill(.green).frame(width: 6, height: 6)
                     Text(toast)
                         .font(.caption.weight(.medium))
+                    if canUndo {
+                        Button("撤销") {
+                            Task { await controller.inboxVM.undoLastAction() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
                 }
                 .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.12)))
-                .shadow(radius: 10)
+                .padding(.vertical, 9)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: AetherRadius.md, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: AetherRadius.md, style: .continuous).stroke(AetherPalette.hairlineStrong, lineWidth: 0.5))
+                .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
                 .task(id: toast) {
-                    try? await Task.sleep(nanoseconds: 2_600_000_000)
+                    let delay: UInt64 = canUndo ? 5_000_000_000 : 2_600_000_000
+                    try? await Task.sleep(nanoseconds: delay)
                     if controller.inboxVM.toastMessage == toast {
                         controller.inboxVM.toastMessage = nil
                     }
@@ -875,6 +884,10 @@ struct RootContentView: View {
                     controller.updater.isPresented = false
                     return nil
                 }
+                if controller.inboxVM.selectedMessageIds.count > 1 {
+                    controller.inboxVM.clearMultiSelection()
+                    return nil
+                }
                 return event
             }
 
@@ -892,6 +905,14 @@ struct RootContentView: View {
                 let key = event.charactersIgnoringModifiers?.lowercased()
                 if key == "r", let detail = controller.inboxVM.selectedMessageDetail {
                     controller.composeVM.openReply(to: detail, accounts: controller.inboxVM.accounts)
+                    return nil
+                }
+                if key == "z", !isTypingInText, controller.inboxVM.pendingUndoAction != nil {
+                    Task { await controller.inboxVM.undoLastAction() }
+                    return nil
+                }
+                if key == "a", !isTypingInText {
+                    controller.inboxVM.selectAllFiltered()
                     return nil
                 }
                 if (event.keyCode == 51 || event.keyCode == 117), !isTypingInText {
@@ -979,11 +1000,11 @@ struct RootContentView: View {
         controller.showAddAccountModal = false
 
         controller.updater.state = .available(AppcastManifest(
-            version: "1.6.1",
-            build: 11,
-            releaseDate: "2026-12-26T12:00:00Z",
-            notesMarkdown: "- 极简重构三栏布局：移除侧栏技术遥测噪声、精简顶栏与阅读工具栏、无框沉浸阅读体验\n- 修复历史单冒号文件夹重复增量同步死循环、IMAP IDLE 假死套接字泄漏与 SQLite 重复 HTML 膨胀",
-            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v1.6.1/AetherMail-1.6.1-arm64.zip",
+            version: "1.7.1",
+            build: 12,
+            releaseDate: "2026-12-27T12:00:00Z",
+            notesMarkdown: "- 邮件列表支持多选批量操作（⌘/⇧/⌘A）、悬停快捷按钮与列表全部已读\n- 归档与删除支持即时撤销（⌘Z），订阅邮件支持一键安全退订",
+            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v1.7.1/AetherMail-1.7.1-arm64.zip",
             sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             sizeBytes: 17_400_000,
             minMacos: "15.0"

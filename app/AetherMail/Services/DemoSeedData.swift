@@ -352,6 +352,13 @@ public enum DemoSeedData {
             attachments = []
         }
 
+        let headers: [HeaderPair] = msg.id == "m7"
+            ? [
+                HeaderPair(name: "List-Unsubscribe", value: "<https://swift.org/unsubscribe/weekly>, <mailto:unsubscribe@swift.org>"),
+                HeaderPair(name: "List-Unsubscribe-Post", value: "List-Unsubscribe=One-Click")
+            ]
+            : []
+
         return MessageDetail(
             summary: msg,
             textBody: msg.snippet,
@@ -359,7 +366,8 @@ public enum DemoSeedData {
             sanitizedHtmlBody: nil,
             rawBlake3Hash: "demo-\(msg.id)",
             attachments: attachments,
-            extraction: ext
+            extraction: ext,
+            headers: headers
         )
     }
 }

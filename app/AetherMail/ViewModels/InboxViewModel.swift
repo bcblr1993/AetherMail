@@ -1,6 +1,24 @@
 import Foundation
 import Observation
 
+public struct UndoableMailAction: Equatable, Sendable {
+    public struct Entry: Equatable, Sendable {
+        public let messageId: String
+        public let originalFolderId: String
+        public let snapshot: MessageSummary
+    }
+
+    public let id: UUID
+    public let summary: String
+    public let entries: [Entry]
+
+    public init(id: UUID = UUID(), summary: String, entries: [Entry]) {
+        self.id = id
+        self.summary = summary
+        self.entries = entries
+    }
+}
+
 @MainActor
 @Observable
 public final class InboxViewModel {
@@ -11,7 +29,9 @@ public final class InboxViewModel {
     public var messages: [MessageSummary] = []
     public var nextCursor: PageCursor?
     public var selectedMessageId: String?
+    public var selectedMessageIds: Set<String> = []
     public var selectedMessageDetail: MessageDetail?
+    public var pendingUndoAction: UndoableMailAction?
     public var extractionsByMessageId: [String: ExtractionResult] = [:]
     public var storageStats: StorageStats?
     public var isLoading: Bool = false
@@ -334,6 +354,7 @@ public final class InboxViewModel {
 
     public func selectView(_ view: SidebarView) async {
         selectedView = view
+        selectedMessageIds.removeAll()
         guard view != .rules else { return }
         if nextCursor != nil || messages.count >= 200 || view != .unified {
             if let page = try? await coreClient.listMessages(queryForView(view, limit: 200)) {
@@ -370,6 +391,7 @@ public final class InboxViewModel {
 
     public func selectMessage(id: String) async {
         selectedMessageId = id
+        selectedMessageIds = [id]
         var shouldMarkRead = false
         if let idx = messages.firstIndex(where: { $0.id == id }), !messages[idx].isRead {
             messages[idx].isRead = true
@@ -470,7 +492,261 @@ public final class InboxViewModel {
         scheduleDetailLoad(for: prevId)
     }
 
+    public func toggleSelection(id: String) {
+        if selectedMessageIds.contains(id) {
+            selectedMessageIds.remove(id)
+            if selectedMessageId == id {
+                selectedMessageId = selectedMessageIds.first
+                if let next = selectedMessageId {
+                    scheduleDetailLoad(for: next)
+                }
+            }
+        } else {
+            if let current = selectedMessageId, selectedMessageIds.isEmpty {
+                selectedMessageIds.insert(current)
+            }
+            selectedMessageIds.insert(id)
+            selectedMessageId = id
+            scheduleDetailLoad(for: id)
+        }
+    }
+
+    public func selectRange(to targetId: String) {
+        let list = filteredMessages
+        guard let targetIdx = list.firstIndex(where: { $0.id == targetId }) else { return }
+        let anchorIdx = selectedMessageId.flatMap { aid in list.firstIndex(where: { $0.id == aid }) } ?? targetIdx
+        let lower = min(anchorIdx, targetIdx)
+        let upper = max(anchorIdx, targetIdx)
+        for idx in lower...upper {
+            selectedMessageIds.insert(list[idx].id)
+        }
+        selectedMessageId = targetId
+        scheduleDetailLoad(for: targetId)
+    }
+
+    public func selectAllFiltered() {
+        let ids = filteredMessages.map(\.id)
+        selectedMessageIds = Set(ids)
+        if selectedMessageId == nil, let first = ids.first {
+            selectedMessageId = first
+            scheduleDetailLoad(for: first)
+        }
+    }
+
+    public func clearMultiSelection() {
+        if let current = selectedMessageId {
+            selectedMessageIds = [current]
+        } else {
+            selectedMessageIds.removeAll()
+        }
+    }
+
+    public var effectiveBatchSelectionIds: [String] {
+        let filteredIds = Set(filteredMessages.map(\.id))
+        let intersected = selectedMessageIds.filter { filteredIds.contains($0) }
+        if !intersected.isEmpty {
+            return Array(intersected)
+        }
+        if let single = selectedMessageId, filteredIds.contains(single) {
+            return [single]
+        }
+        return []
+    }
+
+    public func batchSetRead(_ isRead: Bool) async {
+        let ids = effectiveBatchSelectionIds
+        guard !ids.isEmpty else { return }
+        let idSet = Set(ids)
+        var deltaUnread = 0
+        for idx in messages.indices where idSet.contains(messages[idx].id) {
+            if messages[idx].isRead != isRead {
+                messages[idx].isRead = isRead
+                if !isExcludedFromUnified(messages[idx]) {
+                    deltaUnread += isRead ? -1 : 1
+                }
+            }
+        }
+        if let cur = selectedMessageDetail, idSet.contains(cur.summary.id) {
+            selectedMessageDetail?.summary.isRead = isRead
+        }
+        if let count = serverUnreadCount {
+            serverUnreadCount = max(0, count + deltaUnread)
+        }
+        do {
+            try await coreClient.mutateMessages(messageIds: ids, mutation: .markRead(isRead))
+            toastMessage = "已将 \(ids.count) 封邮件标为\(isRead ? "已读" : "未读")"
+            clearMultiSelection()
+        } catch {
+            await loadInitial(preservingError: false)
+            errorMessage = FriendlyErrorTranslator.translate(error).summary
+        }
+    }
+
+    public func batchSetStarred(_ starred: Bool) async {
+        let ids = effectiveBatchSelectionIds
+        guard !ids.isEmpty else { return }
+        let idSet = Set(ids)
+        for idx in messages.indices where idSet.contains(messages[idx].id) {
+            messages[idx].isStarred = starred
+        }
+        if let cur = selectedMessageDetail, idSet.contains(cur.summary.id) {
+            selectedMessageDetail?.summary.isStarred = starred
+        }
+        do {
+            try await coreClient.mutateMessages(messageIds: ids, mutation: .markStarred(starred))
+            await refreshAuxiliaryViewCounts()
+            toastMessage = starred ? "已星标 \(ids.count) 封邮件" : "已取消 \(ids.count) 封星标"
+            clearMultiSelection()
+        } catch {
+            await loadInitial(preservingError: false)
+            errorMessage = FriendlyErrorTranslator.translate(error).summary
+        }
+    }
+
+    public func batchArchiveSelected() async {
+        let ids = effectiveBatchSelectionIds
+        guard !ids.isEmpty else { return }
+        if ids.count == 1 {
+            await archiveMessage(id: ids[0])
+            clearMultiSelection()
+            return
+        }
+        let snapshotMessages = messages
+        let snapshotSelectedId = selectedMessageId
+        let idSet = Set(ids)
+        var undoEntries: [UndoableMailAction.Entry] = []
+        var groupedByArchiveFolder: [String: [String]] = [:]
+
+        for idx in stride(from: messages.count - 1, through: 0, by: -1) where idSet.contains(messages[idx].id) {
+            let orig = messages[idx]
+            undoEntries.append(UndoableMailAction.Entry(messageId: orig.id, originalFolderId: orig.folderId, snapshot: orig))
+            if let archiveFolder = foldersByAccountId[orig.accountId]?.first(where: { $0.role == .archive }) {
+                messages[idx].folderId = archiveFolder.id
+                groupedByArchiveFolder[archiveFolder.id, default: []].append(orig.id)
+            } else {
+                messages.remove(at: idx)
+                groupedByArchiveFolder["archive", default: []].append(orig.id)
+            }
+        }
+        selectedMessageIds.removeAll()
+        selectedMessageId = filteredMessages.first?.id
+
+        do {
+            for (folderKey, groupIds) in groupedByArchiveFolder {
+                let targetId: String? = folderKey == "archive" ? nil : folderKey
+                try await coreClient.archiveMessages(messageIds: groupIds, archiveFolderId: targetId)
+            }
+            await refreshFolders(for: accounts)
+            await refreshAuxiliaryViewCounts()
+            let label = "已归档 \(ids.count) 封邮件"
+            pendingUndoAction = UndoableMailAction(summary: label, entries: undoEntries)
+            toastMessage = label
+        } catch {
+            messages = snapshotMessages
+            selectedMessageId = snapshotSelectedId
+            errorMessage = FriendlyErrorTranslator.translate(error).summary
+        }
+        await reloadCurrentDetailAfterListChange()
+    }
+
+    public func batchTrashSelected() async {
+        let ids = effectiveBatchSelectionIds
+        guard !ids.isEmpty else { return }
+        if ids.count == 1 {
+            await moveMessageToTrash(id: ids[0])
+            clearMultiSelection()
+            return
+        }
+        let snapshotMessages = messages
+        let snapshotSelectedId = selectedMessageId
+        let idSet = Set(ids)
+        let inTrashAlready = selectedView == .trash
+        var undoEntries: [UndoableMailAction.Entry] = []
+        var groupedByTrashFolder: [String: [String]] = [:]
+
+        for idx in stride(from: messages.count - 1, through: 0, by: -1) where idSet.contains(messages[idx].id) {
+            let orig = messages[idx]
+            if !inTrashAlready {
+                undoEntries.append(UndoableMailAction.Entry(messageId: orig.id, originalFolderId: orig.folderId, snapshot: orig))
+            }
+            if !inTrashAlready, let trashFolder = foldersByAccountId[orig.accountId]?.first(where: { $0.role == .trash }) {
+                messages[idx].folderId = trashFolder.id
+                groupedByTrashFolder[trashFolder.id, default: []].append(orig.id)
+            } else {
+                messages.remove(at: idx)
+                groupedByTrashFolder["trash", default: []].append(orig.id)
+            }
+        }
+        selectedMessageIds.removeAll()
+        selectedMessageId = filteredMessages.first?.id
+
+        do {
+            if inTrashAlready {
+                try await coreClient.mutateMessages(messageIds: ids, mutation: .delete(permanent: true))
+                pendingUndoAction = nil
+                toastMessage = "已彻底删除 \(ids.count) 封邮件"
+            } else {
+                for (folderKey, groupIds) in groupedByTrashFolder {
+                    try await coreClient.mutateMessages(messageIds: groupIds, mutation: .moveToFolder(folderId: folderKey))
+                }
+                let label = "已移入废纸篓 \(ids.count) 封邮件"
+                pendingUndoAction = UndoableMailAction(summary: label, entries: undoEntries)
+                toastMessage = label
+            }
+            await refreshFolders(for: accounts)
+            await refreshAuxiliaryViewCounts()
+        } catch {
+            messages = snapshotMessages
+            selectedMessageId = snapshotSelectedId
+            errorMessage = FriendlyErrorTranslator.translate(error).summary
+        }
+        await reloadCurrentDetailAfterListChange()
+    }
+
+    public func markAllUnreadAsReadInCurrentView() async {
+        let unreadIds = filteredMessages.filter { !$0.isRead }.map(\.id)
+        guard !unreadIds.isEmpty else { return }
+        selectedMessageIds = Set(unreadIds)
+        await batchSetRead(true)
+    }
+
+    public func undoLastAction() async {
+        guard let action = pendingUndoAction else { return }
+        pendingUndoAction = nil
+        var groupedByOrigFolder: [String: [String]] = [:]
+        for entry in action.entries {
+            groupedByOrigFolder[entry.originalFolderId, default: []].append(entry.messageId)
+            if let idx = messages.firstIndex(where: { $0.id == entry.messageId }) {
+                messages[idx].folderId = entry.originalFolderId
+            } else {
+                messages.append(entry.snapshot)
+            }
+        }
+        messages.sort { $0.receivedAt > $1.receivedAt }
+        if let firstRestored = action.entries.first?.messageId {
+            selectedMessageId = firstRestored
+            selectedMessageIds = [firstRestored]
+        }
+
+        do {
+            for (origFolderId, ids) in groupedByOrigFolder {
+                try await coreClient.mutateMessages(messageIds: ids, mutation: .moveToFolder(folderId: origFolderId))
+            }
+            await refreshFolders(for: accounts)
+            await refreshAuxiliaryViewCounts()
+            toastMessage = "已撤销操作"
+            await reloadCurrentDetailAfterListChange()
+        } catch {
+            errorMessage = "撤销失败：\(FriendlyErrorTranslator.translate(error).summary)"
+            await loadInitial(preservingError: true)
+        }
+    }
+
     public func archiveSelected() async {
+        if selectedMessageIds.count > 1 {
+            await batchArchiveSelected()
+            return
+        }
         guard let id = selectedMessageId else { return }
         await archiveMessage(id: id)
     }
@@ -478,7 +754,8 @@ public final class InboxViewModel {
     public func archiveMessage(id: String) async {
         let snapshotMessages = messages
         let snapshotSelectedId = selectedMessageId
-        let removedSubject = messages.first(where: { $0.id == id })?.subject ?? ""
+        let origSummary = messages.first(where: { $0.id == id })
+        let removedSubject = origSummary?.subject ?? ""
         let listBefore = filteredMessages
         let removedIdx = listBefore.firstIndex(where: { $0.id == id })
         var targetArchiveFolderId: String?
@@ -500,7 +777,14 @@ public final class InboxViewModel {
             try await coreClient.archiveMessages(messageIds: [id], archiveFolderId: targetArchiveFolderId)
             await refreshFolders(for: accounts)
             await refreshAuxiliaryViewCounts()
-            toastMessage = "已归档「\(String(removedSubject.prefix(18)))」"
+            let msg = "已归档「\(String(removedSubject.prefix(18)))」"
+            if let origSummary {
+                pendingUndoAction = UndoableMailAction(
+                    summary: msg,
+                    entries: [UndoableMailAction.Entry(messageId: origSummary.id, originalFolderId: origSummary.folderId, snapshot: origSummary)]
+                )
+            }
+            toastMessage = msg
         } catch {
             messages = snapshotMessages
             selectedMessageId = snapshotSelectedId
@@ -510,6 +794,10 @@ public final class InboxViewModel {
     }
 
     public func moveSelectedToTrash() async {
+        if selectedMessageIds.count > 1 {
+            await batchTrashSelected()
+            return
+        }
         guard let id = selectedMessageId else { return }
         await moveMessageToTrash(id: id)
     }
@@ -517,10 +805,11 @@ public final class InboxViewModel {
     public func moveMessageToTrash(id: String) async {
         let snapshotMessages = messages
         let snapshotSelectedId = selectedMessageId
-        let removedSubject = messages.first(where: { $0.id == id })?.subject ?? ""
+        let origSummary = messages.first(where: { $0.id == id })
+        let removedSubject = origSummary?.subject ?? ""
         let listBefore = filteredMessages
         let removedIdx = listBefore.firstIndex(where: { $0.id == id })
-        let inTrashAlready = messages.first(where: { $0.id == id }).flatMap { folderRole(for: $0) } == .trash
+        let inTrashAlready = origSummary.flatMap { folderRole(for: $0) } == .trash
         var targetTrashFolderId: String = "trash"
 
         if let idx = messages.firstIndex(where: { $0.id == id }) {
@@ -539,10 +828,18 @@ public final class InboxViewModel {
         do {
             if inTrashAlready {
                 try await coreClient.mutateMessages(messageIds: [id], mutation: .delete(permanent: true))
+                pendingUndoAction = nil
                 toastMessage = "已彻底删除「\(String(removedSubject.prefix(18)))」"
             } else {
                 try await coreClient.mutateMessages(messageIds: [id], mutation: .moveToFolder(folderId: targetTrashFolderId))
-                toastMessage = "已移入废纸篓「\(String(removedSubject.prefix(18)))」"
+                let msg = "已移入废纸篓「\(String(removedSubject.prefix(18)))」"
+                if let origSummary {
+                    pendingUndoAction = UndoableMailAction(
+                        summary: msg,
+                        entries: [UndoableMailAction.Entry(messageId: origSummary.id, originalFolderId: origSummary.folderId, snapshot: origSummary)]
+                    )
+                }
+                toastMessage = msg
             }
             await refreshFolders(for: accounts)
             await refreshAuxiliaryViewCounts()

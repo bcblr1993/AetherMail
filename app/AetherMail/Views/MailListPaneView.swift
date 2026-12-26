@@ -31,35 +31,68 @@ struct MailListPaneView: View {
     var body: some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .firstTextBaseline) {
+                HStack(alignment: .center) {
                     Text(headerTitle)
                         .font(.system(size: 15, weight: .semibold))
                     Spacer()
                     Text("\(inboxVM.filteredMessages.count) 封")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.tertiary)
+
+                    if !inboxVM.filteredMessages.isEmpty {
+                        Menu {
+                            let unreadCount = inboxVM.filteredMessages.filter { !$0.isRead }.count
+                            if unreadCount > 0 {
+                                Button("当前列表全部标为已读 (\(unreadCount))") {
+                                    Task { await inboxVM.markAllUnreadAsReadInCurrentView() }
+                                }
+                            }
+                            Button("全选当前列表 (⌘A)") {
+                                inboxVM.selectAllFiltered()
+                            }
+                            if inboxVM.selectedMessageIds.count > 1 {
+                                Button("取消多选 (Esc)") {
+                                    inboxVM.clearMultiSelection()
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 22, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .help("列表操作")
+                    }
                 }
 
-                HStack(spacing: 4) {
-                    ForEach(QuickFilterChip.allCases, id: \.self) { chip in
-                        let selected = inboxVM.quickFilter == chip
-                        Button {
-                            inboxVM.setQuickFilter(chip)
-                        } label: {
-                            Text(shortLabel(for: chip))
-                                .font(.caption.weight(selected ? .medium : .regular))
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .foregroundStyle(selected ? .primary : .secondary)
-                                .background(
-                                    selected ? Color.primary.opacity(0.11) : Color.clear,
-                                    in: Capsule()
-                                )
-                                .contentShape(Capsule())
+                if inboxVM.selectedMessageIds.count > 1 {
+                    batchActionBar
+                } else {
+                    HStack(spacing: 4) {
+                        ForEach(QuickFilterChip.allCases, id: \.self) { chip in
+                            let selected = inboxVM.quickFilter == chip
+                            Button {
+                                inboxVM.setQuickFilter(chip)
+                            } label: {
+                                Text(shortLabel(for: chip))
+                                    .font(.caption.weight(selected ? .medium : .regular))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .foregroundStyle(selected ? .primary : .secondary)
+                                    .background(
+                                        selected ? Color.primary.opacity(0.11) : Color.clear,
+                                        in: Capsule()
+                                    )
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
+                        Spacer()
                     }
-                    Spacer()
                 }
             }
             .padding(.horizontal, 14)
@@ -99,18 +132,28 @@ struct MailListPaneView: View {
                         LazyVStack(spacing: 0) {
                             let items = inboxVM.filteredMessages
                             ForEach(Array(items.enumerated()), id: \.element.id) { index, msg in
-                                let isSelected = inboxVM.selectedMessageId == msg.id
-                                let nextSelected = index + 1 < items.count && inboxVM.selectedMessageId == items[index + 1].id
+                                let isSelected = inboxVM.selectedMessageId == msg.id || inboxVM.selectedMessageIds.contains(msg.id)
+                                let nextSelected = index + 1 < items.count && (inboxVM.selectedMessageId == items[index + 1].id || inboxVM.selectedMessageIds.contains(items[index + 1].id))
 
                                 MailRowView(
                                     message: msg,
                                     extraction: inboxVM.extractionsByMessageId[msg.id],
-                                    isSelected: isSelected
+                                    isSelected: isSelected,
+                                    onToggleRead: { Task { await inboxVM.toggleRead(messageId: msg.id) } },
+                                    onArchive: { Task { await inboxVM.archiveMessage(id: msg.id) } },
+                                    onTrash: { Task { await inboxVM.moveMessageToTrash(id: msg.id) } }
                                 )
                                 .id(msg.id)
                                 .contentShape(Rectangle())
                                 .onTapGesture {
-                                    Task { await inboxVM.selectMessage(id: msg.id) }
+                                    let flags = NSEvent.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                                    if flags.contains(.command) {
+                                        inboxVM.toggleSelection(id: msg.id)
+                                    } else if flags.contains(.shift) {
+                                        inboxVM.selectRange(to: msg.id)
+                                    } else {
+                                        Task { await inboxVM.selectMessage(id: msg.id) }
+                                    }
                                 }
                                 .contextMenu {
                                     Button(msg.isRead ? "标为未读" : "标为已读") {
@@ -184,6 +227,60 @@ struct MailListPaneView: View {
         .background(Color(nsColor: .controlBackgroundColor))
     }
 
+    private var batchActionBar: some View {
+        HStack(spacing: 6) {
+            Text("已选 \(inboxVM.selectedMessageIds.count) 封")
+                .font(.caption.weight(.medium).monospacedDigit())
+                .foregroundStyle(Color.accentColor)
+            Spacer()
+            Button {
+                Task { await inboxVM.batchSetRead(true) }
+            } label: {
+                Image(systemName: "envelope.open")
+                    .font(.caption)
+            }
+            .buttonStyle(.borderless)
+            .help("标为已读")
+
+            Button {
+                Task { await inboxVM.batchSetStarred(true) }
+            } label: {
+                Image(systemName: "star")
+                    .font(.caption)
+            }
+            .buttonStyle(.borderless)
+            .help("加星标")
+
+            Button {
+                Task { await inboxVM.batchArchiveSelected() }
+            } label: {
+                Image(systemName: "archivebox")
+                    .font(.caption)
+            }
+            .buttonStyle(.borderless)
+            .help("批量归档 (E)")
+
+            Button {
+                Task { await inboxVM.batchTrashSelected() }
+            } label: {
+                Image(systemName: "trash")
+                    .font(.caption)
+            }
+            .buttonStyle(.borderless)
+            .help("批量删除")
+
+            Button("取消") {
+                inboxVM.clearMultiSelection()
+            }
+            .buttonStyle(.borderless)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(AetherPalette.activeSurface, in: RoundedRectangle(cornerRadius: AetherRadius.sm, style: .continuous))
+    }
+
     private func shortLabel(for chip: QuickFilterChip) -> String {
         switch chip {
         case .all: return "全部"
@@ -198,6 +295,11 @@ private struct MailRowView: View {
     let message: MessageSummary
     let extraction: ExtractionResult?
     let isSelected: Bool
+    var onToggleRead: () -> Void = {}
+    var onArchive: () -> Void = {}
+    var onTrash: () -> Void = {}
+
+    @State private var isHovered = false
 
     var body: some View {
         let avatar = avatarVisuals(for: message.from)
@@ -229,19 +331,47 @@ private struct MailRowView: View {
 
                     Spacer(minLength: 4)
 
-                    if message.isStarred {
-                        Image(systemName: "star.fill")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.orange)
-                    }
-                    if message.hasAttachments {
-                        Image(systemName: "paperclip")
-                            .font(.system(size: 10))
+                    if isHovered {
+                        HStack(spacing: 6) {
+                            Button(action: onToggleRead) {
+                                Image(systemName: message.isRead ? "envelope.badge" : "envelope.open")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help(message.isRead ? "标为未读" : "标为已读")
+
+                            Button(action: onArchive) {
+                                Image(systemName: "archivebox")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("归档")
+
+                            Button(action: onTrash) {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("删除")
+                        }
+                    } else {
+                        if message.isStarred {
+                            Image(systemName: "star.fill")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.orange)
+                        }
+                        if message.hasAttachments {
+                            Image(systemName: "paperclip")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.tertiary)
+                        }
+                        Text(relativeTimestamp(message.receivedAt))
+                            .font(.caption2.monospacedDigit())
                             .foregroundStyle(.tertiary)
                     }
-                    Text(relativeTimestamp(message.receivedAt))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.tertiary)
                 }
 
                 Text(message.subject)
@@ -273,11 +403,12 @@ private struct MailRowView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 10)
         .background(
-            isSelected ? AetherPalette.activeSurface : Color.clear,
+            isSelected ? AetherPalette.activeSurface : (isHovered ? AetherPalette.hoverSurface : Color.clear),
             in: RoundedRectangle(cornerRadius: AetherRadius.sm, style: .continuous)
         )
         .padding(.horizontal, 6)
         .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
     }
 
     private var compactExtractionTag: String? {

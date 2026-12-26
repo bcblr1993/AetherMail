@@ -20,6 +20,7 @@ struct ReadingPaneView: View {
     @State private var webContentHeight: CGFloat = 320
     @State private var inlineAttachments: [InlineAttachmentPayload] = []
     @State private var cachedTrackingStrippedCount: Int = 0
+    @State private var pendingUnsubscribe: UnsubscribeInfo?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -93,6 +94,25 @@ struct ReadingPaneView: View {
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .alert("确认退订此邮件列表？", isPresented: Binding(
+            get: { pendingUnsubscribe != nil },
+            set: { if !$0 { pendingUnsubscribe = nil } }
+        )) {
+            Button("取消", role: .cancel) { pendingUnsubscribe = nil }
+            Button("打开退订链接") {
+                if let url = pendingUnsubscribe?.primaryURL {
+                    NSWorkspace.shared.open(url)
+                    inboxVM.toastMessage = "已打开退订页面"
+                }
+                pendingUnsubscribe = nil
+            }
+        } message: {
+            if let host = pendingUnsubscribe?.httpsURL?.host {
+                Text("将在默认浏览器中打开 \(host) 的退订页面。")
+            } else {
+                Text("将使用邮件客户端打开该发件人的退订链接。")
+            }
+        }
     }
 
     private var onboardingEmptyState: some View {
@@ -245,10 +265,22 @@ struct ReadingPaneView: View {
                     Text(detail.summary.receivedAt.formatted(date: .abbreviated, time: .shortened))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
-                    if let acc {
-                        Text(acc.displayName ?? acc.email)
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
+                    HStack(spacing: 8) {
+                        if let unsub = UnsubscribeParser.parse(headers: detail.headers) {
+                            Button("退订") {
+                                pendingUnsubscribe = unsub
+                            }
+                            .buttonStyle(.plain)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .underline()
+                            .help("退订此发件人的订阅邮件")
+                        }
+                        if let acc {
+                            Text(acc.displayName ?? acc.email)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
                     }
                 }
             }
