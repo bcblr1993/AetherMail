@@ -79,10 +79,14 @@ struct SidebarPaneView: View {
     let onDeleteAccount: (AccountConfig) -> Void
     var onToggleBackfillPause: () -> Void = {}
     var onTriggerBackfill: () -> Void = {}
+    var scheduledSends: [ScheduledSendItem] = []
+    var onSendScheduledNow: (String) -> Void = { _ in }
+    var onCancelScheduledToDraft: (String) -> Void = { _ in }
 
     @State private var accountPendingRename: AccountConfig?
     @State private var renameDraft = ""
     @State private var accountPendingDelete: AccountConfig?
+    @State private var showScheduledPopover = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -231,6 +235,76 @@ struct SidebarPaneView: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
                     .background(AetherPalette.subtleSurface, in: RoundedRectangle(cornerRadius: AetherRadius.xs, style: .continuous))
+                }
+
+                if !scheduledSends.isEmpty {
+                    Button {
+                        showScheduledPopover.toggle()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "clock.badge.checkmark")
+                                .font(.system(size: 13))
+                                .foregroundStyle(Color.accentColor)
+                                .frame(width: 18)
+                            Text("定时发送队列")
+                                .font(.callout)
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Spacer(minLength: 8)
+                            Text("\(scheduledSends.count)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(AetherPalette.activeSurface, in: RoundedRectangle(cornerRadius: AetherRadius.sm, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .popover(isPresented: $showScheduledPopover, arrowEdge: .trailing) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("待发送定时邮件 (\(scheduledSends.count))")
+                                .font(.callout.weight(.semibold))
+                            HairlineDivider()
+                            ForEach(scheduledSends) { item in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(item.compose.subject.isEmpty ? "(无主题)" : item.compose.subject)
+                                        .font(.caption.weight(.medium))
+                                        .lineLimit(1)
+                                    Text("收件人：\(item.compose.to.map(\.address).joined(separator: ", "))")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    Text("预计发送：\(item.scheduledAt.formatted(date: .abbreviated, time: .shortened))")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(Color.accentColor)
+                                    if let err = item.lastError {
+                                        Text("上次尝试失败：\(err)")
+                                            .font(.caption2)
+                                            .foregroundStyle(.orange)
+                                    }
+                                    HStack(spacing: 8) {
+                                        Button("立即发送") {
+                                            onSendScheduledNow(item.id)
+                                        }
+                                        .controlSize(.mini)
+                                        .buttonStyle(.borderedProminent)
+                                        Button("取消转草稿") {
+                                            onCancelScheduledToDraft(item.id)
+                                        }
+                                        .controlSize(.mini)
+                                        .buttonStyle(.bordered)
+                                    }
+                                    .padding(.top, 2)
+                                }
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(AetherPalette.subtleSurface, in: RoundedRectangle(cornerRadius: AetherRadius.sm, style: .continuous))
+                            }
+                        }
+                        .padding(14)
+                        .frame(width: 300)
+                    }
                 }
 
                 Button {

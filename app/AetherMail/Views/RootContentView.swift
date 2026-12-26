@@ -46,6 +46,7 @@ public final class AppController {
     public var showAddAccountModal: Bool = false
     public var showShortcutsModal: Bool = false
     public var showInMailFindBar: Bool = false
+    public var pendingScheduledSends: [ScheduledSendItem] = []
     public var isCompactingStorage: Bool = false
     public var lastCompactSummary: String?
     public var appearanceMode: AppAppearanceMode = ReadingAndComposePreferences.shared.appearanceMode {
@@ -77,6 +78,7 @@ public final class AppController {
 
     private let draftStorage: FileDraftStorage
     private let snoozeStore: SnoozeStore
+    private let scheduledSendStore: ScheduledSendStore
     private var eventLoopTask: Task<Void, Never>?
     private var backfillTask: Task<Void, Never>?
     private var snoozeCheckTask: Task<Void, Never>?
@@ -139,6 +141,8 @@ public final class AppController {
             self.pushPrefs = PushPreferencesStore()
         }
         self.snoozeStore = SnoozeStore(fileURL: effectiveDemo ? nil : appDir.appendingPathComponent("snoozes.json"))
+        self.scheduledSendStore = ScheduledSendStore(fileURL: effectiveDemo ? nil : appDir.appendingPathComponent("scheduled-sends.json"))
+        self.pendingScheduledSends = scheduledSendStore.allItems()
 
         let client: any CoreClientProtocol
         var initFailure: String?
@@ -259,9 +263,82 @@ public final class AppController {
                 if !due.isEmpty {
                     NotificationService.shared.updateDockBadge(unreadCount: self.inboxVM.unreadTotalCount)
                 }
+                await self.processDueScheduledSends()
                 try? await Task.sleep(nanoseconds: 30_000_000_000)
             }
         }
+    }
+
+    public func scheduleOutboundEmail(_ compose: ComposeMessage, at targetDate: Date) {
+        let item = ScheduledSendItem(compose: compose, scheduledAt: targetDate)
+        scheduledSendStore.enqueue(item)
+        pendingScheduledSends = scheduledSendStore.allItems()
+        inboxVM.toastMessage = "已安排定时发送：\(targetDate.formatted(date: .abbreviated, time: .shortened))"
+    }
+
+    public func cancelScheduledSendToDraft(id: String) {
+        guard let item = scheduledSendStore.remove(id: id) else { return }
+        pendingScheduledSends = scheduledSendStore.allItems()
+        composeVM.openPrefilled(
+            accounts: inboxVM.accounts,
+            to: item.compose.to.map(\.address).joined(separator: ", "),
+            cc: item.compose.cc.map(\.address).joined(separator: ", "),
+            bcc: item.compose.bcc.map(\.address).joined(separator: ", "),
+            subject: item.compose.subject,
+            body: item.compose.textBody ?? ""
+        )
+        composeVM.selectedAccountId = item.compose.accountId
+        composeVM.attachments = item.compose.attachments
+        inboxVM.toastMessage = "已取消定时发送并转回草稿"
+    }
+
+    public func sendScheduledItemNow(id: String) async {
+        guard let item = pendingScheduledSends.first(where: { $0.id == id }) else { return }
+        await dispatchScheduledItem(item)
+    }
+
+    public func processDueScheduledSends(asOf now: Date = Date()) async {
+        let due = scheduledSendStore.dueItems(asOf: now)
+        for item in due {
+            await dispatchScheduledItem(item)
+        }
+    }
+
+    private func dispatchScheduledItem(_ item: ScheduledSendItem) async {
+        guard let acc = inboxVM.accounts.first(where: { $0.id == item.compose.accountId }),
+              let creds = loadCredentials(for: acc) else {
+            scheduledSendStore.markError(id: item.id, error: "发件账号凭据缺失")
+            pendingScheduledSends = scheduledSendStore.allItems()
+            return
+        }
+        do {
+            try await coreClient.sendMessage(item.compose, credentials: creds, localRef: item.id)
+            scheduledSendStore.remove(id: item.id)
+            pendingScheduledSends = scheduledSendStore.allItems()
+            inboxVM.toastMessage = "定时邮件「\(String(item.compose.subject.prefix(18)))」已发出"
+        } catch {
+            let msg = FriendlyErrorTranslator.translate(error, provider: acc.provider).summary
+            scheduledSendStore.markError(id: item.id, error: msg)
+            pendingScheduledSends = scheduledSendStore.allItems()
+        }
+    }
+
+    public func checkAccountHealth() async -> (corePingMs: Int, statuses: [String: String]) {
+        let start = Date()
+        let pingOk = (try? await coreClient.ping()) != nil
+        let latencyMs = max(1, Int((Date().timeIntervalSince(start) * 1000).rounded()))
+        var result: [String: String] = [:]
+        for acc in inboxVM.accounts {
+            if !pingOk {
+                result[acc.id] = "核心引擎异常"
+            } else if let _ = loadCredentials(for: acc) {
+                let mutedTag = pushPrefs.isAccountMuted(acc.id) ? " · 已静音" : ""
+                result[acc.id] = "健康 · 凭据就绪\(mutedTag)"
+            } else {
+                result[acc.id] = "钥匙串凭据缺失，请重新接入"
+            }
+        }
+        return (latencyMs, result)
     }
 
     public func buildSyncVaultPayload() -> SyncVaultPayload {
@@ -295,7 +372,8 @@ public final class AppController {
             quietEndHour: pushPrefs.quietEndHour,
             allowOtpDuringQuietHours: pushPrefs.allowOtpDuringQuietHours,
             allowVipDuringQuietHours: pushPrefs.allowVipDuringQuietHours,
-            vipOnlyNotifications: pushPrefs.vipOnlyNotifications
+            vipOnlyNotifications: pushPrefs.vipOnlyNotifications,
+            customTemplates: ReadingAndComposePreferences.shared.customTemplates
         )
         return SyncVaultPayload(
             exportedAt: Date(),
@@ -419,6 +497,9 @@ public final class AppController {
         pushPrefs.allowOtpDuringQuietHours = p.allowOtpDuringQuietHours
         pushPrefs.allowVipDuringQuietHours = p.allowVipDuringQuietHours
         pushPrefs.vipOnlyNotifications = p.vipOnlyNotifications
+        if let templates = p.customTemplates, !templates.isEmpty {
+            ReadingAndComposePreferences.shared.customTemplates = templates
+        }
 
         await inboxVM.loadInitial(preservingError: false)
         await rulesVM.loadRules()
@@ -934,7 +1015,10 @@ struct RootContentView: View {
                             }
                         },
                         onToggleBackfillPause: { controller.toggleBackfillPause() },
-                        onTriggerBackfill: { controller.startBackgroundBackfillLoop(forceRestart: true) }
+                        onTriggerBackfill: { controller.startBackgroundBackfillLoop(forceRestart: true) },
+                        scheduledSends: controller.pendingScheduledSends,
+                        onSendScheduledNow: { id in Task { await controller.sendScheduledItemNow(id: id) } },
+                        onCancelScheduledToDraft: { id in controller.cancelScheduledSendToDraft(id: id) }
                     )
                     .frame(minWidth: 196, idealWidth: 216, maxWidth: 260)
 
@@ -1054,7 +1138,10 @@ struct RootContentView: View {
                 ModalBackdrop(onDismiss: { controller.composeVM.closeAndPreserveDraftIfNeeded() }) {
                     ComposeModalView(
                         composeVM: controller.composeVM,
-                        keychainStore: controller.keychainStore
+                        keychainStore: controller.keychainStore,
+                        onScheduleSend: { msg, targetDate in
+                            controller.scheduleOutboundEmail(msg, at: targetDate)
+                        }
                     )
                 }
             }
@@ -1450,13 +1537,13 @@ struct RootContentView: View {
         controller.showAddAccountModal = false
 
         controller.updater.state = .available(AppcastManifest(
-            version: "2.3.1",
-            build: 18,
-            releaseDate: "2027-01-05T12:00:00Z",
-            notesMarkdown: "- 完整注册 macOS 默认邮件客户端（mailto:）与 aethermail:// 深度链接，一键对接浏览器、Raycast 与快捷指令\n- 写信弹窗支持原生拖拽文件添加附件，新增 Dock 图标右键快捷菜单与完整顶部原生菜单栏命令",
-            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v2.3.1/AetherMail-2.3.1-arm64.zip",
+            version: "2.4.1",
+            build: 19,
+            releaseDate: "2027-01-08T12:00:00Z",
+            notesMarkdown: "- 新增邮件定时发送（Scheduled Send）与到期后台自动投递，支持取消转回草稿或立即发送\n- 新增自定义快捷回复模板库（同步接入 iCloud 加密保险库）以及账号页一键健康体检面板",
+            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v2.4.1/AetherMail-2.4.1-arm64.zip",
             sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-            sizeBytes: 18_000_000,
+            sizeBytes: 18_100_000,
             minMacos: "15.0"
         ))
         controller.updater.isPresented = true

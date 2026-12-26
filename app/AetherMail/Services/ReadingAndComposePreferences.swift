@@ -35,7 +35,19 @@ public enum MailListDensity: String, CaseIterable, Sendable {
     }
 }
 
-/// Persists compose signature, appearance, list density, and reading comfort preferences in UserDefaults.
+public struct ReplyTemplate: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public var title: String
+    public var body: String
+
+    public init(id: String = UUID().uuidString, title: String, body: String) {
+        self.id = id
+        self.title = title
+        self.body = body
+    }
+}
+
+/// Persists compose signature, appearance, list density, custom reply templates, and reading comfort preferences in UserDefaults.
 public final class ReadingAndComposePreferences: @unchecked Sendable {
     public static let shared = ReadingAndComposePreferences()
 
@@ -44,6 +56,7 @@ public final class ReadingAndComposePreferences: @unchecked Sendable {
     private static let readingZoomKey = "AetherMail.ReadingZoomScale"
     private static let appearanceModeKey = "AetherMail.AppearanceMode"
     private static let listDensityKey = "AetherMail.MailListDensity"
+    private static let customTemplatesKey = "AetherMail.CustomReplyTemplates"
 
     public static let minZoom: Double = 0.85
     public static let maxZoom: Double = 1.40
@@ -53,6 +66,12 @@ public final class ReadingAndComposePreferences: @unchecked Sendable {
         ("附件请查收", "您好，相关资料已放在附件中，请查收，如有任何问题随时联系。"),
         ("确认无误", "您好，内容已核对确认无误，可以按计划推进。")
     ]
+
+    public static var defaultTemplates: [ReplyTemplate] {
+        defaultSnippets.enumerated().map { idx, item in
+            ReplyTemplate(id: "default-\(idx)", title: item.title, body: item.body)
+        }
+    }
 
     private let defaults: UserDefaults
 
@@ -97,6 +116,36 @@ public final class ReadingAndComposePreferences: @unchecked Sendable {
         set {
             defaults.set(newValue.rawValue, forKey: Self.listDensityKey)
         }
+    }
+
+    public var customTemplates: [ReplyTemplate] {
+        get {
+            guard let data = defaults.data(forKey: Self.customTemplatesKey),
+                  let decoded = try? CoreJSON.makeDecoder().decode([ReplyTemplate].self, from: data) else {
+                return Self.defaultTemplates
+            }
+            return decoded
+        }
+        set {
+            if let data = try? CoreJSON.makeEncoder().encode(newValue) {
+                defaults.set(data, forKey: Self.customTemplatesKey)
+            }
+        }
+    }
+
+    public func addTemplate(title: String, body: String) {
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let b = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, !b.isEmpty else { return }
+        var current = customTemplates
+        current.append(ReplyTemplate(title: t, body: b))
+        customTemplates = current
+    }
+
+    public func removeTemplate(id: String) {
+        var current = customTemplates
+        current.removeAll { $0.id == id }
+        customTemplates = current
     }
 
     public static func clampZoom(_ value: Double) -> Double {

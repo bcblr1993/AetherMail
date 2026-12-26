@@ -336,6 +336,32 @@ public final class ComposeViewModel {
         return nil
     }
 
+    public func buildValidatedComposeMessage() -> ComposeMessage? {
+        if let err = validationError() {
+            errorMessage = err
+            return nil
+        }
+        errorMessage = nil
+        return ComposeMessage(
+            accountId: selectedAccountId,
+            to: parseAddresses(toText),
+            cc: parseAddresses(ccText),
+            bcc: parseAddresses(bccText),
+            subject: subject,
+            textBody: bodyText,
+            htmlBody: nil,
+            inReplyTo: inReplyTo,
+            references: references,
+            attachments: attachments
+        )
+    }
+
+    public func clearAfterScheduling() async {
+        isDraftDirty = false
+        isPresented = false
+        await draftStorage.clearDraft()
+    }
+
     public func queueSend(
         credentialsProvider: @escaping @Sendable (String) async throws -> CredentialPayload
     ) {

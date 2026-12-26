@@ -43,6 +43,7 @@ public struct SyncedPreferences: Codable, Equatable, Sendable {
     public var allowOtpDuringQuietHours: Bool
     public var allowVipDuringQuietHours: Bool
     public var vipOnlyNotifications: Bool
+    public var customTemplates: [ReplyTemplate]?
 
     public init(
         syncIntervalSeconds: Int = 180,
@@ -68,7 +69,8 @@ public struct SyncedPreferences: Codable, Equatable, Sendable {
         quietEndHour: Int = 8,
         allowOtpDuringQuietHours: Bool = true,
         allowVipDuringQuietHours: Bool = true,
-        vipOnlyNotifications: Bool = false
+        vipOnlyNotifications: Bool = false,
+        customTemplates: [ReplyTemplate]? = nil
     ) {
         self.syncIntervalSeconds = syncIntervalSeconds
         self.historySyncDays = historySyncDays
@@ -94,6 +96,7 @@ public struct SyncedPreferences: Codable, Equatable, Sendable {
         self.allowOtpDuringQuietHours = allowOtpDuringQuietHours
         self.allowVipDuringQuietHours = allowVipDuringQuietHours
         self.vipOnlyNotifications = vipOnlyNotifications
+        self.customTemplates = customTemplates
     }
 
     public init(from decoder: Decoder) throws {
@@ -122,6 +125,7 @@ public struct SyncedPreferences: Codable, Equatable, Sendable {
         self.allowOtpDuringQuietHours = try c.decodeIfPresent(Bool.self, forKey: .allowOtpDuringQuietHours) ?? true
         self.allowVipDuringQuietHours = try c.decodeIfPresent(Bool.self, forKey: .allowVipDuringQuietHours) ?? true
         self.vipOnlyNotifications = try c.decodeIfPresent(Bool.self, forKey: .vipOnlyNotifications) ?? false
+        self.customTemplates = try c.decodeIfPresent([ReplyTemplate].self, forKey: .customTemplates)
     }
 }
 

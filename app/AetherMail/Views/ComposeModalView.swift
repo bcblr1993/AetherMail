@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 struct ComposeModalView: View {
     @Bindable var composeVM: ComposeViewModel
     let keychainStore: any KeychainStoreProtocol
+    var onScheduleSend: ((ComposeMessage, Date) -> Void)? = nil
     @State private var isDropTargeted = false
 
     var body: some View {
@@ -159,9 +160,9 @@ struct ComposeModalView: View {
                 .help("添加附件")
 
                 Menu {
-                    ForEach(ReadingAndComposePreferences.defaultSnippets, id: \.title) { snippet in
-                        Button(snippet.title) {
-                            composeVM.insertSnippet(snippet.body)
+                    ForEach(ReadingAndComposePreferences.shared.customTemplates) { tpl in
+                        Button(tpl.title) {
+                            composeVM.insertSnippet(tpl.body)
                         }
                     }
                 } label: {
@@ -186,6 +187,25 @@ struct ComposeModalView: View {
                     Task { await composeVM.saveDraftNow() }
                 }
                 .buttonStyle(.bordered)
+
+                if let onScheduleSend {
+                    Menu {
+                        ForEach(SnoozePreset.allCases, id: \.self) { preset in
+                            Button(preset.title) {
+                                if let msg = composeVM.buildValidatedComposeMessage() {
+                                    onScheduleSend(msg, preset.targetDate())
+                                    Task { await composeVM.clearAfterScheduling() }
+                                }
+                            }
+                        }
+                    } label: {
+                        Label("定时发", systemImage: "clock")
+                            .font(.callout)
+                    }
+                    .menuStyle(.borderedButton)
+                    .fixedSize()
+                    .help("定时发送邮件")
+                }
 
                 Button("发送") {
                     let ks = keychainStore

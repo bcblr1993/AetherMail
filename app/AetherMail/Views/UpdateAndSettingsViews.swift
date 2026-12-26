@@ -245,6 +245,12 @@ struct SettingsView: View {
     @State private var notificationAuthStatus: UNAuthorizationStatus = .notDetermined
     @State private var isDefaultMailClient = false
     @State private var defaultMailFeedback: String?
+    @State private var customTemplates: [ReplyTemplate] = ReadingAndComposePreferences.shared.customTemplates
+    @State private var newTemplateTitle = ""
+    @State private var newTemplateBody = ""
+    @State private var healthStatuses: [String: String] = [:]
+    @State private var healthSummaryText: String?
+    @State private var isCheckingHealth = false
 
     var body: some View {
         TabView {
@@ -547,6 +553,52 @@ struct SettingsView: View {
                         }
                 }
             }
+
+            Section("快捷回复模板（自动同步至 iCloud）") {
+                ForEach(customTemplates) { tpl in
+                    HStack(alignment: .top, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(tpl.title)
+                                .font(.caption.weight(.medium))
+                            Text(tpl.body)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Button {
+                            ReadingAndComposePreferences.shared.removeTemplate(id: tpl.id)
+                            customTemplates = ReadingAndComposePreferences.shared.customTemplates
+                            controller.scheduleICloudBackupIfEnabled()
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("新模板标题（如：合同已回传）", text: $newTemplateTitle)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                    HStack(spacing: 6) {
+                        TextField("模板正文内容…", text: $newTemplateBody)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                        Button("添加模板") {
+                            ReadingAndComposePreferences.shared.addTemplate(title: newTemplateTitle, body: newTemplateBody)
+                            customTemplates = ReadingAndComposePreferences.shared.customTemplates
+                            newTemplateTitle = ""
+                            newTemplateBody = ""
+                            controller.scheduleICloudBackupIfEnabled()
+                        }
+                        .controlSize(.small)
+                        .disabled(newTemplateTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || newTemplateBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+            }
         }
         .formStyle(.grouped)
     }
@@ -577,6 +629,11 @@ struct SettingsView: View {
                                 Text(acc.email)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                                if let health = healthStatuses[acc.id] {
+                                    Text(health)
+                                        .font(.caption2)
+                                        .foregroundStyle(health.contains("缺失") || health.contains("异常") ? .orange : .green)
+                                }
                             }
                             Spacer()
                             let isMuted = controller.pushPrefs.isAccountMuted(acc.id)
@@ -605,7 +662,24 @@ struct SettingsView: View {
                         }
                     }
                     HStack {
+                        if let healthSummaryText {
+                            Text(healthSummaryText)
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
                         Spacer()
+                        Button(isCheckingHealth ? "体检中…" : "连接体检") {
+                            isCheckingHealth = true
+                            Task {
+                                let res = await controller.checkAccountHealth()
+                                healthStatuses = res.statuses
+                                healthSummaryText = "内核响应 \(res.corePingMs) ms · 已检测 \(res.statuses.count) 个账号"
+                                isCheckingHealth = false
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isCheckingHealth)
                         Button("添加更多邮箱") {
                             controller.showAddAccountModal = true
                         }

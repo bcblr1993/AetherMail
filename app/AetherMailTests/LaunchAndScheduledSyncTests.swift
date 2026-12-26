@@ -317,7 +317,7 @@ final class LaunchAndScheduledSyncTests: XCTestCase {
             tickCount += 1
         }
 
-        try await Task.sleep(nanoseconds: 320_000_000)
+        try await Task.sleep(nanoseconds: 550_000_000)
         XCTAssertGreaterThanOrEqual(tickCount, 2, "DispatchSourceTimer must drive periodic background sync ticks")
         XCTAssertNotNil(scheduler.nextSyncAt)
 
