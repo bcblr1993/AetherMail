@@ -5,7 +5,9 @@ import SwiftUI
 
 struct MailListPaneView: View {
     let inboxVM: InboxViewModel
+    var pushPrefs: PushPreferencesStore? = nil
     var isCompactDensity: Bool = false
+    var onPreferencesChanged: (() -> Void)? = nil
     var onReplyMessage: ((String) -> Void)? = nil
     var onReplyAllMessage: ((String) -> Void)? = nil
     var onForwardMessage: ((String) -> Void)? = nil
@@ -141,6 +143,8 @@ struct MailListPaneView: View {
                                     message: msg,
                                     extraction: inboxVM.extractionsByMessageId[msg.id],
                                     snoozeEntry: inboxVM.snoozedEntriesById[msg.id],
+                                    isVipSender: pushPrefs?.isVip(email: msg.from.address) ?? false,
+                                    isMutedThread: pushPrefs?.isThreadMuted(msg.threadId) ?? false,
                                     isSelected: isSelected,
                                     isCompactDensity: isCompactDensity,
                                     onToggleRead: { Task { await inboxVM.toggleRead(messageId: msg.id) } },
@@ -165,6 +169,21 @@ struct MailListPaneView: View {
                                     }
                                     Button(msg.isStarred ? "取消星标" : "加入星标") {
                                         Task { await inboxVM.toggleStar(messageId: msg.id) }
+                                    }
+                                    if let pushPrefs {
+                                        let isVip = pushPrefs.isVip(email: msg.from.address)
+                                        Button(isVip ? "移出 VIP 发件人" : "设为 VIP 发件人") {
+                                            pushPrefs.toggleVip(msg.from.address)
+                                            inboxVM.toastMessage = isVip ? "已移出 VIP 发件人" : "已设为 VIP 发件人"
+                                            onPreferencesChanged?()
+                                        }
+                                        if let tid = msg.threadId, !tid.isEmpty {
+                                            let muted = pushPrefs.isThreadMuted(tid)
+                                            Button(muted ? "取消静音此会话" : "静音此会话推送") {
+                                                pushPrefs.toggleThreadMuted(tid)
+                                                inboxVM.toastMessage = muted ? "已恢复此会话推送" : "已静音此会话推送"
+                                            }
+                                        }
                                     }
                                     Divider()
                                     if let onReplyMessage {
@@ -312,6 +331,8 @@ private struct MailRowView: View {
     let message: MessageSummary
     let extraction: ExtractionResult?
     var snoozeEntry: SnoozeEntry? = nil
+    var isVipSender: Bool = false
+    var isMutedThread: Bool = false
     let isSelected: Bool
     var isCompactDensity: Bool = false
     var onToggleRead: () -> Void = {}
@@ -348,6 +369,20 @@ private struct MailRowView: View {
                         .font(.system(size: 13, weight: message.isRead ? .medium : .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
+
+                    if isVipSender {
+                        Text("VIP")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 1)
+                            .background(Color.orange.opacity(0.14), in: Capsule())
+                    }
+                    if isMutedThread {
+                        Image(systemName: "bell.slash")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.tertiary)
+                    }
 
                     Spacer(minLength: 4)
 

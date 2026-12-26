@@ -17,6 +17,7 @@ public final class AppController {
     public let launchAtLogin: LaunchAtLoginService
     public let syncScheduler: BackgroundSyncScheduler
     public let iCloudSync: ICloudConfigSyncService
+    public let pushPrefs: PushPreferencesStore
     public var isDemoMode: Bool
     public var syncIntervalSeconds: Int {
         get { syncScheduler.intervalSeconds }
@@ -132,8 +133,10 @@ public final class AppController {
                 keyStore: InMemoryVaultKeyStore(),
                 defaults: isolatedSuite
             )
+            self.pushPrefs = PushPreferencesStore(defaults: isolatedSuite)
         } else {
             self.iCloudSync = ICloudConfigSyncService()
+            self.pushPrefs = PushPreferencesStore()
         }
         self.snoozeStore = SnoozeStore(fileURL: effectiveDemo ? nil : appDir.appendingPathComponent("snoozes.json"))
 
@@ -172,6 +175,20 @@ public final class AppController {
             Task {
                 try? await self.coreClient.mutateMessages(messageIds: [messageId], mutation: .markRead(true))
                 await self.inboxVM.loadInitial(preservingError: true)
+                NotificationService.shared.updateDockBadge(unreadCount: self.inboxVM.unreadTotalCount)
+            }
+        }
+        NotificationService.shared.onArchiveMessage = { [weak self] messageId in
+            guard let self else { return }
+            Task {
+                await self.inboxVM.archiveMessage(id: messageId)
+                NotificationService.shared.updateDockBadge(unreadCount: self.inboxVM.unreadTotalCount)
+            }
+        }
+        NotificationService.shared.onSnoozeOneHour = { [weak self] messageId in
+            guard let self else { return }
+            Task {
+                await self.inboxVM.snoozeMessage(id: messageId, until: SnoozePreset.oneHour.targetDate())
                 NotificationService.shared.updateDockBadge(unreadCount: self.inboxVM.unreadTotalCount)
             }
         }
@@ -270,7 +287,15 @@ public final class AppController {
             autoCheckOnLaunch: updater.autoCheckOnLaunch,
             feedURLString: updater.feedURLString,
             gmailOAuthClientId: oauthStore.clientId(for: .gmail),
-            outlookOAuthClientId: oauthStore.clientId(for: .outlook)
+            outlookOAuthClientId: oauthStore.clientId(for: .outlook),
+            vipSenders: pushPrefs.vipSenders,
+            mutedAccountIds: Array(pushPrefs.mutedAccountIds).sorted(),
+            quietHoursEnabled: pushPrefs.quietHoursEnabled,
+            quietStartHour: pushPrefs.quietStartHour,
+            quietEndHour: pushPrefs.quietEndHour,
+            allowOtpDuringQuietHours: pushPrefs.allowOtpDuringQuietHours,
+            allowVipDuringQuietHours: pushPrefs.allowVipDuringQuietHours,
+            vipOnlyNotifications: pushPrefs.vipOnlyNotifications
         )
         return SyncVaultPayload(
             exportedAt: Date(),
@@ -386,6 +411,14 @@ public final class AppController {
         if !p.outlookOAuthClientId.isEmpty {
             oauthStore.saveClientId(p.outlookOAuthClientId, for: .outlook)
         }
+        pushPrefs.vipSenders = p.vipSenders
+        pushPrefs.mutedAccountIds = Set(p.mutedAccountIds)
+        pushPrefs.quietHoursEnabled = p.quietHoursEnabled
+        pushPrefs.quietStartHour = p.quietStartHour
+        pushPrefs.quietEndHour = p.quietEndHour
+        pushPrefs.allowOtpDuringQuietHours = p.allowOtpDuringQuietHours
+        pushPrefs.allowVipDuringQuietHours = p.allowVipDuringQuietHours
+        pushPrefs.vipOnlyNotifications = p.vipOnlyNotifications
 
         await inboxVM.loadInitial(preservingError: false)
         await rulesVM.loadRules()
@@ -758,15 +791,48 @@ public final class AppController {
                 let freshUnread = inboxVM.messages.filter { msg in
                     !msg.isRead && !existingIds.contains(msg.id) && messageIds.contains(msg.id)
                 }
-                for msg in freshUnread.prefix(3) {
-                    let sender = msg.from.name?.isEmpty == false ? (msg.from.name ?? msg.from.address) : msg.from.address
-                    await NotificationService.shared.notifyNewMessage(
-                        from: sender,
-                        subject: msg.subject,
-                        snippet: msg.snippet,
-                        accountName: accName,
-                        messageId: msg.id
+                var deliverableNormal: [MessageSummary] = []
+                for msg in freshUnread {
+                    let decision = pushPrefs.evaluateNotification(
+                        accountId: msg.accountId,
+                        senderEmail: msg.from.address,
+                        threadId: msg.threadId,
+                        isOtp: msg.category == .otp
                     )
+                    guard case let .deliver(_, isVip) = decision else { continue }
+                    if isVip {
+                        let sender = msg.from.name?.isEmpty == false ? (msg.from.name ?? msg.from.address) : msg.from.address
+                        await NotificationService.shared.notifyNewMessage(
+                            from: sender,
+                            subject: msg.subject,
+                            snippet: msg.snippet,
+                            accountName: accName,
+                            messageId: msg.id,
+                            isVip: true
+                        )
+                    } else {
+                        deliverableNormal.append(msg)
+                    }
+                }
+                if deliverableNormal.count >= 4, let first = deliverableNormal.first {
+                    let senders = deliverableNormal.map { $0.from.name?.isEmpty == false ? ($0.from.name ?? $0.from.address) : $0.from.address }
+                    await NotificationService.shared.notifyBatchSummary(
+                        count: deliverableNormal.count,
+                        senders: senders,
+                        firstMessageId: first.id
+                    )
+                } else {
+                    for msg in deliverableNormal {
+                        let sender = msg.from.name?.isEmpty == false ? (msg.from.name ?? msg.from.address) : msg.from.address
+                        await NotificationService.shared.notifyNewMessage(
+                            from: sender,
+                            subject: msg.subject,
+                            snippet: msg.snippet,
+                            accountName: accName,
+                            messageId: msg.id,
+                            isVip: false
+                        )
+                    }
                 }
             } else if case .syncCompleted = event {
                 hasCompletedInitialSync = true
@@ -789,7 +855,13 @@ public final class AppController {
                !CommandLine.arguments.contains("--capture-ui") {
                 let matchingMsg = inboxVM.messages.first(where: { $0.id == messageId })
                 let isRecentUnread = matchingMsg.map { !$0.isRead && Date().timeIntervalSince($0.receivedAt) < 1800 } ?? true
-                if isRecentUnread {
+                let decision = pushPrefs.evaluateNotification(
+                    accountId: matchingMsg?.accountId ?? "",
+                    senderEmail: matchingMsg?.from.address ?? "",
+                    threadId: matchingMsg?.threadId,
+                    isOtp: true
+                )
+                if isRecentUnread, case .deliver = decision {
                     await NotificationService.shared.notifyOtpDetected(
                         code: otp.code,
                         serviceName: otp.serviceName,
@@ -849,7 +921,9 @@ struct RootContentView: View {
                     } else {
                         MailListPaneView(
                             inboxVM: controller.inboxVM,
+                            pushPrefs: controller.pushPrefs,
                             isCompactDensity: controller.listDensity == .compact,
+                            onPreferencesChanged: { controller.scheduleICloudBackupIfEnabled() },
                             onReplyMessage: { msgId in
                                 Task {
                                     await controller.inboxVM.selectMessage(id: msgId)
@@ -882,6 +956,8 @@ struct RootContentView: View {
                             coreClient: controller.coreClient,
                             keychainStore: controller.keychainStore,
                             sanitizer: controller.sanitizer,
+                            pushPrefs: controller.pushPrefs,
+                            onPreferencesChanged: { controller.scheduleICloudBackupIfEnabled() },
                             onReply: { detail in
                                 controller.composeVM.openReply(to: detail, accounts: controller.inboxVM.accounts)
                             },
@@ -1349,13 +1425,13 @@ struct RootContentView: View {
         controller.showAddAccountModal = false
 
         controller.updater.state = .available(AppcastManifest(
-            version: "2.1.1",
-            build: 16,
-            releaseDate: "2026-12-31T12:00:00Z",
-            notesMarkdown: "- 新增 iCloud 端到端加密配置同步（AES-256-GCM），支持卸载重装自动解密恢复全部邮箱、规则与偏好\n- 支持恢复密钥（AMVK-…）、可选自定义同步口令以及离线加密备份文件导出与导入",
-            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v2.1.1/AetherMail-2.1.1-arm64.zip",
+            version: "2.2.1",
+            build: 17,
+            releaseDate: "2027-01-02T12:00:00Z",
+            notesMarkdown: "- 智能推送全面升级：支持 VIP 发件人优先提醒、免打扰时段（验证码/VIP 可穿透）、防刷屏批量汇总与会话静音\n- 通知中心新增一键「标为已读 / 归档 / 1 小时后提醒」，菜单栏新增最近未读快览与一键免打扰",
+            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v2.2.1/AetherMail-2.2.1-arm64.zip",
             sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-            sizeBytes: 17_800_000,
+            sizeBytes: 17_900_000,
             minMacos: "15.0"
         ))
         controller.updater.isPresented = true
@@ -1448,7 +1524,61 @@ struct MenuBarHelperView: View {
                 }
             }
 
+            let recentUnread = controller.inboxVM.messages
+                .filter { msg in
+                    let f = msg.folderId.lowercased()
+                    return !msg.isRead && !f.contains("trash") && !f.contains("spam") && !f.contains("sent")
+                }
+                .prefix(3)
+            if !recentUnread.isEmpty {
+                Divider()
+                Text("最近未读")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.tertiary)
+                ForEach(Array(recentUnread)) { msg in
+                    HStack(spacing: 6) {
+                        Button {
+                            NSApp.activate(ignoringOtherApps: true)
+                            openWindow(id: "main")
+                            Task { await controller.inboxVM.jumpToMessage(id: msg.id) }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(msg.from.name ?? msg.from.address)
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
+                                Text(msg.subject)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            Task {
+                                await controller.inboxVM.toggleRead(messageId: msg.id)
+                                NotificationService.shared.updateDockBadge(unreadCount: controller.inboxVM.unreadTotalCount)
+                            }
+                        } label: {
+                            Image(systemName: "checkmark.circle")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("标为已读")
+                    }
+                }
+            }
+
             Divider()
+
+            Toggle("临时免打扰（仅验证码/VIP 穿透）", isOn: Binding(
+                get: { controller.pushPrefs.manualTemporaryDND },
+                set: { controller.pushPrefs.manualTemporaryDND = $0 }
+            ))
+            .font(.caption)
 
             Button("打开主窗口") {
                 NSApp.activate(ignoringOtherApps: true)

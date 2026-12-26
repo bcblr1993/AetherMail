@@ -8,6 +8,8 @@ struct ReadingPaneView: View {
     let coreClient: any CoreClientProtocol
     let keychainStore: any KeychainStoreProtocol
     let sanitizer: HTMLSanitizer
+    var pushPrefs: PushPreferencesStore? = nil
+    var onPreferencesChanged: (() -> Void)? = nil
     let onReply: (MessageDetail) -> Void
     let onReplyAll: (MessageDetail) -> Void
     let onForward: (MessageDetail) -> Void
@@ -24,6 +26,8 @@ struct ReadingPaneView: View {
         coreClient: any CoreClientProtocol,
         keychainStore: any KeychainStoreProtocol,
         sanitizer: HTMLSanitizer,
+        pushPrefs: PushPreferencesStore? = nil,
+        onPreferencesChanged: (() -> Void)? = nil,
         onReply: @escaping (MessageDetail) -> Void,
         onReplyAll: @escaping (MessageDetail) -> Void,
         onForward: @escaping (MessageDetail) -> Void,
@@ -39,6 +43,8 @@ struct ReadingPaneView: View {
         self.coreClient = coreClient
         self.keychainStore = keychainStore
         self.sanitizer = sanitizer
+        self.pushPrefs = pushPrefs
+        self.onPreferencesChanged = onPreferencesChanged
         self.onReply = onReply
         self.onReplyAll = onReplyAll
         self.onForward = onForward
@@ -277,6 +283,21 @@ struct ReadingPaneView: View {
                     showFindBar = true
                     isFindFieldFocused = true
                 }
+                if let pushPrefs {
+                    let isVip = pushPrefs.isVip(email: detail.summary.from.address)
+                    Button(isVip ? "移出 VIP 发件人" : "设为 VIP 发件人") {
+                        pushPrefs.toggleVip(detail.summary.from.address)
+                        inboxVM.toastMessage = isVip ? "已移出 VIP 发件人" : "已设为 VIP 发件人"
+                        onPreferencesChanged?()
+                    }
+                    if let tid = detail.summary.threadId, !tid.isEmpty {
+                        let muted = pushPrefs.isThreadMuted(tid)
+                        Button(muted ? "取消静音此会话" : "静音此会话推送") {
+                            pushPrefs.toggleThreadMuted(tid)
+                            inboxVM.toastMessage = muted ? "已恢复此会话推送" : "已静音此会话推送"
+                        }
+                    }
+                }
                 Divider()
                 Toggle("屏蔽远程图片", isOn: $blockRemoteImages)
                 if colorScheme == .dark && (detail.sanitizedHtmlBody ?? detail.htmlBody)?.isEmpty == false {
@@ -355,6 +376,14 @@ struct ReadingPaneView: View {
                     HStack(spacing: 6) {
                         Text(detail.summary.from.name ?? detail.summary.from.address)
                             .font(.callout.weight(.semibold))
+                        if pushPrefs?.isVip(email: detail.summary.from.address) == true {
+                            Text("VIP")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(Color.orange.opacity(0.14), in: Capsule())
+                        }
                         if detail.summary.from.name != nil {
                             Text(detail.summary.from.address)
                                 .font(.caption)

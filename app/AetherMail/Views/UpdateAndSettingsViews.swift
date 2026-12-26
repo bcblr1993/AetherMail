@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
+import UserNotifications
 
 // MARK: - Clean Update Modal
 
@@ -240,6 +241,8 @@ struct SettingsView: View {
     @State private var restoreSecretDraft = ""
     @State private var copiedRecoveryKeyHint = false
     @State private var vaultActionFeedback: String?
+    @State private var newVipInput = ""
+    @State private var notificationAuthStatus: UNAuthorizationStatus = .notDetermined
 
     var body: some View {
         TabView {
@@ -262,6 +265,7 @@ struct SettingsView: View {
         .preferredColorScheme(controller.appearanceMode.colorScheme)
         .onAppear {
             controller.launchAtLogin.refreshStatus()
+            Task { notificationAuthStatus = await NotificationService.shared.authorizationStatus() }
         }
         .alert("重命名邮箱", isPresented: Binding(
             get: { accountPendingRename != nil },
@@ -377,11 +381,128 @@ struct SettingsView: View {
                 ))
             }
 
-            Section("通知") {
-                Toggle("新邮件与验证码桌面通知", isOn: $notificationsEnabled)
-                    .onChange(of: notificationsEnabled) { _, newValue in
-                        NotificationService.shared.notificationsEnabled = newValue
+            Section("智能推送与免打扰") {
+                HStack {
+                    Toggle("新邮件与验证码桌面通知", isOn: $notificationsEnabled)
+                        .onChange(of: notificationsEnabled) { _, newValue in
+                            NotificationService.shared.notificationsEnabled = newValue
+                            controller.scheduleICloudBackupIfEnabled()
+                        }
+                    Spacer()
+                    Button("测试推送") {
+                        Task {
+                            await NotificationService.shared.sendTestNotification()
+                            notificationAuthStatus = await NotificationService.shared.authorizationStatus()
+                        }
                     }
+                    .controlSize(.small)
+                }
+
+                if notificationAuthStatus == .denied {
+                    HStack {
+                        Text("系统通知权限已关闭，请前往 macOS 通知设置开启")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        Button("系统设置") {
+                            NotificationService.shared.openSystemNotificationSettings()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                Toggle("仅推送 VIP 发件人与验证码（专注模式）", isOn: Binding(
+                    get: { controller.pushPrefs.vipOnlyNotifications },
+                    set: {
+                        controller.pushPrefs.vipOnlyNotifications = $0
+                        controller.scheduleICloudBackupIfEnabled()
+                    }
+                ))
+
+                Toggle("开启免打扰时段（夜间静默）", isOn: Binding(
+                    get: { controller.pushPrefs.quietHoursEnabled },
+                    set: {
+                        controller.pushPrefs.quietHoursEnabled = $0
+                        controller.scheduleICloudBackupIfEnabled()
+                    }
+                ))
+
+                if controller.pushPrefs.quietHoursEnabled {
+                    HStack(spacing: 10) {
+                        Picker("开始", selection: Binding(
+                            get: { controller.pushPrefs.quietStartHour },
+                            set: {
+                                controller.pushPrefs.quietStartHour = $0
+                                controller.scheduleICloudBackupIfEnabled()
+                            }
+                        )) {
+                            ForEach(0..<24, id: \.self) { h in
+                                Text(String(format: "%02d:00", h)).tag(h)
+                            }
+                        }
+                        Picker("结束", selection: Binding(
+                            get: { controller.pushPrefs.quietEndHour },
+                            set: {
+                                controller.pushPrefs.quietEndHour = $0
+                                controller.scheduleICloudBackupIfEnabled()
+                            }
+                        )) {
+                            ForEach(0..<24, id: \.self) { h in
+                                Text(String(format: "%02d:00", h)).tag(h)
+                            }
+                        }
+                    }
+                    Toggle("免打扰期间允许验证码穿透提醒", isOn: Binding(
+                        get: { controller.pushPrefs.allowOtpDuringQuietHours },
+                        set: {
+                            controller.pushPrefs.allowOtpDuringQuietHours = $0
+                            controller.scheduleICloudBackupIfEnabled()
+                        }
+                    ))
+                    Toggle("免打扰期间允许 VIP 发件人穿透提醒", isOn: Binding(
+                        get: { controller.pushPrefs.allowVipDuringQuietHours },
+                        set: {
+                            controller.pushPrefs.allowVipDuringQuietHours = $0
+                            controller.scheduleICloudBackupIfEnabled()
+                        }
+                    ))
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        TextField("添加 VIP 邮箱或域名（如 boss@company.com 或 @github.com）", text: $newVipInput)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                            .onSubmit { addVipFromInput() }
+                        Button("添加 VIP") { addVipFromInput() }
+                            .controlSize(.small)
+                            .disabled(newVipInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    if !controller.pushPrefs.vipSenders.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(controller.pushPrefs.vipSenders, id: \.self) { pattern in
+                                    HStack(spacing: 4) {
+                                        Text(pattern)
+                                            .font(.caption2)
+                                        Button {
+                                            controller.pushPrefs.removeVip(pattern)
+                                            controller.scheduleICloudBackupIfEnabled()
+                                        } label: {
+                                            Image(systemName: "xmark")
+                                                .font(.system(size: 8.5, weight: .semibold))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Color.orange.opacity(0.12), in: Capsule())
+                                    .foregroundStyle(.orange)
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             Section("邮件签名") {
@@ -430,6 +551,18 @@ struct SettingsView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
+                            let isMuted = controller.pushPrefs.isAccountMuted(acc.id)
+                            Button {
+                                controller.pushPrefs.setAccountMuted(acc.id, muted: !isMuted)
+                                controller.scheduleICloudBackupIfEnabled()
+                            } label: {
+                                Image(systemName: isMuted ? "bell.slash" : "bell")
+                                    .font(.caption)
+                                    .foregroundStyle(isMuted ? .secondary : Color.accentColor)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .help(isMuted ? "此账号推送已静音，点击开启" : "点击静音此账号的桌面推送")
                             Button("重命名") {
                                 renameDraft = acc.displayName ?? acc.provider.displayName
                                 accountPendingRename = acc
@@ -799,6 +932,14 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    private func addVipFromInput() {
+        let trimmed = newVipInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        controller.pushPrefs.addVip(trimmed)
+        newVipInput = ""
+        controller.scheduleICloudBackupIfEnabled()
     }
 
     private func exportDiagnostics() {

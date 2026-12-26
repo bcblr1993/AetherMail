@@ -35,6 +35,14 @@ public struct SyncedPreferences: Codable, Equatable, Sendable {
     public var feedURLString: String
     public var gmailOAuthClientId: String
     public var outlookOAuthClientId: String
+    public var vipSenders: [String]
+    public var mutedAccountIds: [String]
+    public var quietHoursEnabled: Bool
+    public var quietStartHour: Int
+    public var quietEndHour: Int
+    public var allowOtpDuringQuietHours: Bool
+    public var allowVipDuringQuietHours: Bool
+    public var vipOnlyNotifications: Bool
 
     public init(
         syncIntervalSeconds: Int = 180,
@@ -52,7 +60,15 @@ public struct SyncedPreferences: Codable, Equatable, Sendable {
         autoCheckOnLaunch: Bool = true,
         feedURLString: String = "",
         gmailOAuthClientId: String = "",
-        outlookOAuthClientId: String = ""
+        outlookOAuthClientId: String = "",
+        vipSenders: [String] = [],
+        mutedAccountIds: [String] = [],
+        quietHoursEnabled: Bool = false,
+        quietStartHour: Int = 22,
+        quietEndHour: Int = 8,
+        allowOtpDuringQuietHours: Bool = true,
+        allowVipDuringQuietHours: Bool = true,
+        vipOnlyNotifications: Bool = false
     ) {
         self.syncIntervalSeconds = syncIntervalSeconds
         self.historySyncDays = historySyncDays
@@ -70,6 +86,42 @@ public struct SyncedPreferences: Codable, Equatable, Sendable {
         self.feedURLString = feedURLString
         self.gmailOAuthClientId = gmailOAuthClientId
         self.outlookOAuthClientId = outlookOAuthClientId
+        self.vipSenders = vipSenders
+        self.mutedAccountIds = mutedAccountIds
+        self.quietHoursEnabled = quietHoursEnabled
+        self.quietStartHour = quietStartHour
+        self.quietEndHour = quietEndHour
+        self.allowOtpDuringQuietHours = allowOtpDuringQuietHours
+        self.allowVipDuringQuietHours = allowVipDuringQuietHours
+        self.vipOnlyNotifications = vipOnlyNotifications
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.syncIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .syncIntervalSeconds) ?? 180
+        self.historySyncDays = try c.decodeIfPresent(Int.self, forKey: .historySyncDays) ?? 365
+        self.idlePushEnabled = try c.decodeIfPresent(Bool.self, forKey: .idlePushEnabled) ?? true
+        self.lowPowerAdaptiveEnabled = try c.decodeIfPresent(Bool.self, forKey: .lowPowerAdaptiveEnabled) ?? true
+        self.notificationsEnabled = try c.decodeIfPresent(Bool.self, forKey: .notificationsEnabled) ?? true
+        self.appearanceModeRaw = try c.decodeIfPresent(String.self, forKey: .appearanceModeRaw) ?? AppAppearanceMode.system.rawValue
+        self.listDensityRaw = try c.decodeIfPresent(String.self, forKey: .listDensityRaw) ?? MailListDensity.comfortable.rawValue
+        self.readingZoomScale = try c.decodeIfPresent(Double.self, forKey: .readingZoomScale) ?? 1.0
+        self.isSignatureEnabled = try c.decodeIfPresent(Bool.self, forKey: .isSignatureEnabled) ?? false
+        self.signatureText = try c.decodeIfPresent(String.self, forKey: .signatureText) ?? ""
+        self.launchSilentlyAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchSilentlyAtLogin) ?? true
+        self.keepRunningInMenuBarOnClose = try c.decodeIfPresent(Bool.self, forKey: .keepRunningInMenuBarOnClose) ?? true
+        self.autoCheckOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .autoCheckOnLaunch) ?? true
+        self.feedURLString = try c.decodeIfPresent(String.self, forKey: .feedURLString) ?? ""
+        self.gmailOAuthClientId = try c.decodeIfPresent(String.self, forKey: .gmailOAuthClientId) ?? ""
+        self.outlookOAuthClientId = try c.decodeIfPresent(String.self, forKey: .outlookOAuthClientId) ?? ""
+        self.vipSenders = try c.decodeIfPresent([String].self, forKey: .vipSenders) ?? []
+        self.mutedAccountIds = try c.decodeIfPresent([String].self, forKey: .mutedAccountIds) ?? []
+        self.quietHoursEnabled = try c.decodeIfPresent(Bool.self, forKey: .quietHoursEnabled) ?? false
+        self.quietStartHour = try c.decodeIfPresent(Int.self, forKey: .quietStartHour) ?? 22
+        self.quietEndHour = try c.decodeIfPresent(Int.self, forKey: .quietEndHour) ?? 8
+        self.allowOtpDuringQuietHours = try c.decodeIfPresent(Bool.self, forKey: .allowOtpDuringQuietHours) ?? true
+        self.allowVipDuringQuietHours = try c.decodeIfPresent(Bool.self, forKey: .allowVipDuringQuietHours) ?? true
+        self.vipOnlyNotifications = try c.decodeIfPresent(Bool.self, forKey: .vipOnlyNotifications) ?? false
     }
 }
 
