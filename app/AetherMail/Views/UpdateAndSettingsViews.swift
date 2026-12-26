@@ -1,4 +1,6 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Clean Update Modal
 
@@ -234,6 +236,10 @@ struct SettingsView: View {
     @State private var notificationsEnabled: Bool = NotificationService.shared.notificationsEnabled
     @State private var signatureEnabled: Bool = ReadingAndComposePreferences.shared.isSignatureEnabled
     @State private var signatureText: String = ReadingAndComposePreferences.shared.signatureText
+    @State private var customPassphraseDraft = ""
+    @State private var restoreSecretDraft = ""
+    @State private var copiedRecoveryKeyHint = false
+    @State private var vaultActionFeedback: String?
 
     var body: some View {
         TabView {
@@ -246,10 +252,13 @@ struct SettingsView: View {
             syncAndStorageTab
                 .tabItem { Label("同步与存储", systemImage: "arrow.triangle.2.circlepath") }
 
+            cloudSyncTab
+                .tabItem { Label("云同步", systemImage: "icloud") }
+
             updatesTab
                 .tabItem { Label("更新", systemImage: "arrow.down.circle") }
         }
-        .frame(width: 560, height: 476)
+        .frame(width: 590, height: 490)
         .preferredColorScheme(controller.appearanceMode.colorScheme)
         .onAppear {
             controller.launchAtLogin.refreshStatus()
@@ -594,7 +603,194 @@ struct SettingsView: View {
         .formStyle(.grouped)
     }
 
-    // MARK: Tab 4: Updates
+    // MARK: Tab 4: iCloud Encrypted Sync
+
+    private var cloudSyncTab: some View {
+        let sync = controller.iCloudSync
+        return Form {
+            Section("iCloud 端到端加密配置同步（AES-256-GCM）") {
+                LabeledContent("iCloud 云盘状态") {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(sync.isICloudDriveAvailable ? Color.green : Color.orange)
+                            .frame(width: 7, height: 7)
+                        Text(sync.isICloudDriveAvailable ? "已连接 iCloud 云盘" : "未检测到 iCloud 云盘")
+                            .font(.caption)
+                            .foregroundStyle(sync.isICloudDriveAvailable ? .primary : .secondary)
+                    }
+                }
+
+                Toggle("自动加密同步账号、凭据、规则与偏好到 iCloud", isOn: Binding(
+                    get: { sync.isEnabled },
+                    set: { enabled in
+                        sync.isEnabled = enabled
+                        if enabled {
+                            controller.scheduleICloudBackupIfEnabled()
+                        }
+                    }
+                ))
+                .disabled(!sync.isICloudDriveAvailable)
+
+                Toggle("卸载重装或新环境空配置启动时自动解密恢复", isOn: Binding(
+                    get: { sync.autoRestoreOnEmptyLaunch },
+                    set: { sync.autoRestoreOnEmptyLaunch = $0 }
+                ))
+
+                if let summary = sync.remoteVaultSummary {
+                    LabeledContent("云端加密快照") {
+                        Text("\(summary.accountCount) 账号 · \(summary.ruleCount) 规则 · \(summary.updatedAt.formatted(date: .abbreviated, time: .shortened))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Button(sync.isSyncing ? "同步中…" : "立即加密上传") {
+                        let err = controller.backupConfigToICloud()
+                        vaultActionFeedback = err ?? sync.statusMessage
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(!sync.isICloudDriveAvailable || sync.isSyncing)
+
+                    Button("从 iCloud 恢复") {
+                        let secret = restoreSecretDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Task {
+                            let err = await controller.restoreConfigFromICloud(
+                                passphraseOrRecoveryKey: secret.isEmpty ? nil : secret
+                            )
+                            vaultActionFeedback = err ?? "已成功从 iCloud 加密备份恢复配置"
+                            if err == nil {
+                                restoreSecretDraft = ""
+                            }
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!sync.isICloudDriveAvailable || sync.remoteVaultSummary == nil)
+
+                    Spacer()
+                }
+
+                if sync.remoteVaultSummary != nil && !sync.canAutoDecrypt {
+                    SecureField("输入同步口令或恢复密钥以解锁云端备份", text: $restoreSecretDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                }
+
+                if let msg = vaultActionFeedback ?? sync.lastErrorMessage ?? sync.statusMessage {
+                    Text(msg)
+                        .font(.caption2)
+                        .foregroundStyle(sync.lastErrorMessage != nil ? .orange : .secondary)
+                }
+            }
+
+            Section("加密密钥与跨设备恢复") {
+                LabeledContent("当前加密方式") {
+                    Text(sync.usesCustomPassphrase ? "自定义口令 (PBKDF2-SHA256) + 钥匙串缓存" : "自动钥匙串主密钥 (256-bit)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack {
+                    Text("跨 Mac 换机时可用恢复密钥一键解密，本机卸载重装自动免密解密。")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                    Spacer()
+                    Button(copiedRecoveryKeyHint ? "已复制密钥" : "复制恢复密钥") {
+                        if let keyStr = sync.currentRecoveryKeyString() {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(keyStr, forType: .string)
+                            copiedRecoveryKeyHint = true
+                            Task {
+                                try? await Task.sleep(nanoseconds: 2_200_000_000)
+                                copiedRecoveryKeyHint = false
+                            }
+                        }
+                    }
+                    .controlSize(.small)
+                }
+
+                HStack(spacing: 8) {
+                    SecureField("可选：设置自定义同步口令（跨设备免抄恢复密钥）", text: $customPassphraseDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                    Button("应用口令") {
+                        let pass = customPassphraseDraft
+                        do {
+                            try sync.configureCustomPassphrase(pass, payload: controller.buildSyncVaultPayload())
+                            customPassphraseDraft = ""
+                            vaultActionFeedback = sync.statusMessage
+                        } catch {
+                            vaultActionFeedback = error.localizedDescription
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(customPassphraseDraft.trimmingCharacters(in: .whitespacesAndNewlines).count < 6)
+                }
+            }
+
+            Section("离线加密备份文件 (.aethervault)") {
+                HStack {
+                    Button("导出加密配置…") {
+                        exportLocalEncryptedVault()
+                    }
+                    .controlSize(.small)
+
+                    Button("导入并恢复…") {
+                        importLocalEncryptedVault()
+                    }
+                    .controlSize(.small)
+
+                    Spacer()
+                    Text("所有账号密码与授权码均经过 AES-256-GCM 加密")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear {
+            controller.iCloudSync.refreshRemoteStatus()
+        }
+    }
+
+    private func exportLocalEncryptedVault() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "AetherMail-Backup-v\(controller.updater.currentVersion).aethervault"
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let dest = panel.url {
+            do {
+                try controller.iCloudSync.exportEncryptedBackup(payload: controller.buildSyncVaultPayload(), to: dest)
+                vaultActionFeedback = "已导出加密配置备份至 \(dest.lastPathComponent)"
+            } catch {
+                vaultActionFeedback = error.localizedDescription
+            }
+        }
+    }
+
+    private func importLocalEncryptedVault() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        if panel.runModal() == .OK, let src = panel.url {
+            let secret = restoreSecretDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            Task {
+                do {
+                    let payload = try controller.iCloudSync.importEncryptedBackup(
+                        from: src,
+                        passphraseOrRecoveryKey: secret.isEmpty ? nil : secret
+                    )
+                    let stats = try await controller.applyRestoredVaultPayload(payload)
+                    vaultActionFeedback = "已从本地加密文件恢复 \(stats.accounts) 个账号与 \(stats.rules) 条规则"
+                } catch {
+                    vaultActionFeedback = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    // MARK: Tab 5: Updates
 
     private var updatesTab: some View {
         Form {

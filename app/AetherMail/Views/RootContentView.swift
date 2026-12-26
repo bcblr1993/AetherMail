@@ -16,16 +16,26 @@ public final class AppController {
     public let avatarService: AccountAvatarService
     public let launchAtLogin: LaunchAtLoginService
     public let syncScheduler: BackgroundSyncScheduler
+    public let iCloudSync: ICloudConfigSyncService
     public var isDemoMode: Bool
     public var syncIntervalSeconds: Int {
         get { syncScheduler.intervalSeconds }
-        set { syncScheduler.intervalSeconds = newValue }
+        set {
+            syncScheduler.intervalSeconds = newValue
+            scheduleICloudBackupIfEnabled()
+        }
     }
     public var historySyncDays: Int {
-        didSet { UserDefaults.standard.set(historySyncDays, forKey: Self.historySyncDaysKey) }
+        didSet {
+            UserDefaults.standard.set(historySyncDays, forKey: Self.historySyncDaysKey)
+            scheduleICloudBackupIfEnabled()
+        }
     }
     public var idlePushEnabled: Bool {
-        didSet { UserDefaults.standard.set(idlePushEnabled, forKey: Self.idlePushEnabledKey) }
+        didSet {
+            UserDefaults.standard.set(idlePushEnabled, forKey: Self.idlePushEnabledKey)
+            scheduleICloudBackupIfEnabled()
+        }
     }
 
     public var inboxVM: InboxViewModel
@@ -38,10 +48,16 @@ public final class AppController {
     public var isCompactingStorage: Bool = false
     public var lastCompactSummary: String?
     public var appearanceMode: AppAppearanceMode = ReadingAndComposePreferences.shared.appearanceMode {
-        didSet { ReadingAndComposePreferences.shared.appearanceMode = appearanceMode }
+        didSet {
+            ReadingAndComposePreferences.shared.appearanceMode = appearanceMode
+            scheduleICloudBackupIfEnabled()
+        }
     }
     public var listDensity: MailListDensity = ReadingAndComposePreferences.shared.listDensity {
-        didSet { ReadingAndComposePreferences.shared.listDensity = listDensity }
+        didSet {
+            ReadingAndComposePreferences.shared.listDensity = listDensity
+            scheduleICloudBackupIfEnabled()
+        }
     }
     public var readingZoomScale: Double = ReadingAndComposePreferences.shared.readingZoomScale {
         didSet {
@@ -50,6 +66,7 @@ public final class AppController {
                 readingZoomScale = clamped
             }
             ReadingAndComposePreferences.shared.readingZoomScale = clamped
+            scheduleICloudBackupIfEnabled()
         }
     }
 
@@ -62,6 +79,8 @@ public final class AppController {
     private var eventLoopTask: Task<Void, Never>?
     private var backfillTask: Task<Void, Never>?
     private var snoozeCheckTask: Task<Void, Never>?
+    private var iCloudBackupDebounceTask: Task<Void, Never>?
+    private var isRestoringFromICloud = false
     private var pathMonitor: NWPathMonitor?
     private var sleepObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
@@ -70,13 +89,15 @@ public final class AppController {
     private var hasBootstrapped = false
 
     public init(seedDemo: Bool = CommandLine.arguments.contains("--seed-demo")) {
+        let isXCTestHost = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        let effectiveDemo = seedDemo || isXCTestHost
         self.keychainStore = KeychainStore()
         self.sanitizer = HTMLSanitizer()
         self.updater = AppUpdaterService()
         self.avatarService = AccountAvatarService()
         self.launchAtLogin = LaunchAtLoginService()
         self.syncScheduler = BackgroundSyncScheduler()
-        self.isDemoMode = seedDemo
+        self.isDemoMode = effectiveDemo
         let savedHistoryDays = UserDefaults.standard.object(forKey: Self.historySyncDaysKey) as? Int
         self.historySyncDays = savedHistoryDays ?? 365
         if UserDefaults.standard.object(forKey: Self.idlePushEnabledKey) != nil {
@@ -101,11 +122,24 @@ public final class AppController {
             try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
             self.draftStorage = FileDraftStorage(fileURL: appDir.appendingPathComponent("draft.json"))
         }
-        self.snoozeStore = SnoozeStore(fileURL: seedDemo ? nil : appDir.appendingPathComponent("snoozes.json"))
+        let isIsolatedRun = effectiveDemo
+            || CommandLine.arguments.contains("--capture-ui")
+            || CommandLine.arguments.contains("--data-dir")
+        if isIsolatedRun {
+            let isolatedSuite = UserDefaults(suiteName: "com.aethermail.isolated-sync") ?? .standard
+            self.iCloudSync = ICloudConfigSyncService(
+                vaultFileURL: appDir.appendingPathComponent("icloud-vault-isolated.aethervault"),
+                keyStore: InMemoryVaultKeyStore(),
+                defaults: isolatedSuite
+            )
+        } else {
+            self.iCloudSync = ICloudConfigSyncService()
+        }
+        self.snoozeStore = SnoozeStore(fileURL: effectiveDemo ? nil : appDir.appendingPathComponent("snoozes.json"))
 
         let client: any CoreClientProtocol
         var initFailure: String?
-        if seedDemo {
+        if effectiveDemo {
             client = DemoCoreClient()
         } else {
             do {
@@ -157,6 +191,24 @@ public final class AppController {
             if !isDemoMode {
                 AppUpdaterService.clearPendingUpdateMarker()
             }
+            if !isDemoMode && inboxVM.accounts.isEmpty {
+                iCloudSync.refreshRemoteStatus()
+                if iCloudSync.remoteVaultSummary != nil && iCloudSync.autoRestoreOnEmptyLaunch {
+                    if iCloudSync.canAutoDecrypt {
+                        let restoreErr = await restoreConfigFromICloud(passphraseOrRecoveryKey: nil, silentOnEmpty: true)
+                        if restoreErr == nil && !inboxVM.accounts.isEmpty {
+                            showAddAccountModal = false
+                        } else {
+                            showAddAccountModal = true
+                        }
+                    } else {
+                        iCloudSync.needsUnlockToRestore = true
+                        showAddAccountModal = true
+                    }
+                } else {
+                    showAddAccountModal = true
+                }
+            }
             if !isDemoMode && !inboxVM.accounts.isEmpty {
                 Task {
                     await NotificationService.shared.requestAuthorization()
@@ -164,8 +216,6 @@ public final class AppController {
                     await startIdleWatchersIfEnabled()
                     startBackgroundBackfillLoop()
                 }
-            } else if !isDemoMode && inboxVM.accounts.isEmpty {
-                showAddAccountModal = true
             }
             if updater.autoCheckOnLaunch {
                 Task { await updater.checkForUpdates(userInitiated: false) }
@@ -195,6 +245,154 @@ public final class AppController {
                 try? await Task.sleep(nanoseconds: 30_000_000_000)
             }
         }
+    }
+
+    public func buildSyncVaultPayload() -> SyncVaultPayload {
+        let oauthStore = OAuthClientIdStore()
+        let entries: [SyncedAccountEntry] = inboxVM.accounts.map { acc in
+            let pwd = try? keychainStore.loadPassword(accountId: acc.id)
+            let tokens = try? keychainStore.loadOAuthTokens(accountId: acc.id)
+            return SyncedAccountEntry(config: acc, password: pwd, oauthTokens: tokens)
+        }
+        let prefs = SyncedPreferences(
+            syncIntervalSeconds: syncIntervalSeconds,
+            historySyncDays: historySyncDays,
+            idlePushEnabled: idlePushEnabled,
+            lowPowerAdaptiveEnabled: syncScheduler.lowPowerAdaptiveEnabled,
+            notificationsEnabled: NotificationService.shared.notificationsEnabled,
+            appearanceModeRaw: appearanceMode.rawValue,
+            listDensityRaw: listDensity.rawValue,
+            readingZoomScale: readingZoomScale,
+            isSignatureEnabled: ReadingAndComposePreferences.shared.isSignatureEnabled,
+            signatureText: ReadingAndComposePreferences.shared.signatureText,
+            launchSilentlyAtLogin: launchAtLogin.launchSilentlyAtLogin,
+            keepRunningInMenuBarOnClose: launchAtLogin.keepRunningInMenuBarOnClose,
+            autoCheckOnLaunch: updater.autoCheckOnLaunch,
+            feedURLString: updater.feedURLString,
+            gmailOAuthClientId: oauthStore.clientId(for: .gmail),
+            outlookOAuthClientId: oauthStore.clientId(for: .outlook)
+        )
+        return SyncVaultPayload(
+            exportedAt: Date(),
+            deviceName: Host.current().localizedName ?? "Mac",
+            appVersion: updater.currentVersion,
+            accounts: entries,
+            rules: rulesVM.rules,
+            snoozes: snoozeStore.allEntries(),
+            preferences: prefs
+        )
+    }
+
+    public func scheduleICloudBackupIfEnabled() {
+        guard !isDemoMode,
+              !isRestoringFromICloud,
+              iCloudSync.isEnabled,
+              iCloudSync.isICloudDriveAvailable,
+              !CommandLine.arguments.contains("--capture-ui") else {
+            return
+        }
+        iCloudBackupDebounceTask?.cancel()
+        iCloudBackupDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let self, !Task.isCancelled else { return }
+            let payload = self.buildSyncVaultPayload()
+            guard !payload.accounts.isEmpty || !payload.rules.isEmpty else { return }
+            _ = try? self.iCloudSync.backupNow(payload: payload)
+        }
+    }
+
+    @discardableResult
+    public func backupConfigToICloud() -> String? {
+        let payload = buildSyncVaultPayload()
+        do {
+            try iCloudSync.backupNow(payload: payload)
+            inboxVM.toastMessage = "已加密同步配置到 iCloud（\(payload.accounts.count) 个账号）"
+            return nil
+        } catch {
+            inboxVM.errorMessage = error.localizedDescription
+            return error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    public func restoreConfigFromICloud(
+        passphraseOrRecoveryKey: String? = nil,
+        silentOnEmpty: Bool = false
+    ) async -> String? {
+        do {
+            let payload = try iCloudSync.restorePayload(passphraseOrRecoveryKey: passphraseOrRecoveryKey)
+            let stats = try await applyRestoredVaultPayload(payload)
+            inboxVM.toastMessage = "已从 iCloud 加密备份自动恢复 \(stats.accounts) 个账号与 \(stats.rules) 条规则"
+            return nil
+        } catch {
+            if !silentOnEmpty {
+                inboxVM.errorMessage = error.localizedDescription
+            }
+            return error.localizedDescription
+        }
+    }
+
+    public func applyRestoredVaultPayload(_ payload: SyncVaultPayload) async throws -> (accounts: Int, rules: Int, snoozes: Int) {
+        isRestoringFromICloud = true
+        defer { isRestoringFromICloud = false }
+
+        var restoredAccounts = 0
+        for entry in payload.accounts {
+            _ = try await coreClient.upsertAccount(entry.config)
+            if let pwd = entry.password, !pwd.isEmpty {
+                try? keychainStore.savePassword(pwd, accountId: entry.config.id)
+            }
+            if let tokens = entry.oauthTokens {
+                try? keychainStore.saveOAuthTokens(tokens, accountId: entry.config.id)
+            }
+            restoredAccounts += 1
+        }
+
+        var restoredRules = 0
+        for rule in payload.rules {
+            _ = try await coreClient.saveRule(rule)
+            restoredRules += 1
+        }
+
+        for snooze in payload.snoozes {
+            snoozeStore.snooze(snooze)
+        }
+
+        let p = payload.preferences
+        syncIntervalSeconds = p.syncIntervalSeconds
+        historySyncDays = p.historySyncDays
+        idlePushEnabled = p.idlePushEnabled
+        syncScheduler.lowPowerAdaptiveEnabled = p.lowPowerAdaptiveEnabled
+        NotificationService.shared.notificationsEnabled = p.notificationsEnabled
+        if let mode = AppAppearanceMode(rawValue: p.appearanceModeRaw) {
+            appearanceMode = mode
+        }
+        if let density = MailListDensity(rawValue: p.listDensityRaw) {
+            listDensity = density
+        }
+        readingZoomScale = p.readingZoomScale
+        ReadingAndComposePreferences.shared.isSignatureEnabled = p.isSignatureEnabled
+        ReadingAndComposePreferences.shared.signatureText = p.signatureText
+        launchAtLogin.launchSilentlyAtLogin = p.launchSilentlyAtLogin
+        launchAtLogin.keepRunningInMenuBarOnClose = p.keepRunningInMenuBarOnClose
+        updater.autoCheckOnLaunch = p.autoCheckOnLaunch
+        if !p.feedURLString.isEmpty {
+            updater.feedURLString = p.feedURLString
+        }
+        let oauthStore = OAuthClientIdStore()
+        if !p.gmailOAuthClientId.isEmpty {
+            oauthStore.saveClientId(p.gmailOAuthClientId, for: .gmail)
+        }
+        if !p.outlookOAuthClientId.isEmpty {
+            oauthStore.saveClientId(p.outlookOAuthClientId, for: .outlook)
+        }
+
+        await inboxVM.loadInitial(preservingError: false)
+        await rulesVM.loadRules()
+        NotificationService.shared.updateDockBadge(unreadCount: inboxVM.unreadTotalCount)
+        restartBackgroundSyncLoop()
+        AppLogger.record(category: "sync", "Restored iCloud encrypted vault: accounts=\(restoredAccounts) rules=\(restoredRules) snoozes=\(payload.snoozes.count)")
+        return (restoredAccounts, restoredRules, payload.snoozes.count)
     }
 
     public func switchToDemoMode() async {
@@ -621,7 +819,10 @@ struct RootContentView: View {
                         onOpenAddAccount: { controller.showAddAccountModal = true },
                         onSyncAccount: { acc in Task { await controller.syncSingleAccount(acc) } },
                         onRenameAccount: { acc, newName in
-                            Task { await controller.inboxVM.renameAccount(id: acc.id, newName: newName) }
+                            Task {
+                                await controller.inboxVM.renameAccount(id: acc.id, newName: newName)
+                                controller.scheduleICloudBackupIfEnabled()
+                            }
                         },
                         onDeleteAccount: { acc in
                             Task {
@@ -632,6 +833,7 @@ struct RootContentView: View {
                                     avatarService: controller.avatarService
                                 )
                                 NotificationService.shared.updateDockBadge(unreadCount: controller.inboxVM.unreadTotalCount)
+                                controller.scheduleICloudBackupIfEnabled()
                             }
                         },
                         onToggleBackfillPause: { controller.toggleBackfillPause() },
@@ -719,12 +921,23 @@ struct RootContentView: View {
                         keychainStore: controller.keychainStore,
                         avatarService: controller.avatarService,
                         existingAccounts: controller.inboxVM.accounts,
+                        iCloudSync: controller.iCloudSync,
+                        onRestoreFromICloud: { secretInput in
+                            let err = await controller.restoreConfigFromICloud(passphraseOrRecoveryKey: secretInput)
+                            if err == nil {
+                                await controller.startIdleWatchersIfEnabled()
+                                controller.startBackgroundBackfillLoop(forceRestart: true)
+                                Task { await controller.syncNow() }
+                            }
+                            return err
+                        },
                         onAccountAdded: {
                             await NotificationService.shared.requestAuthorization()
                             await controller.inboxVM.loadInitial()
                             NotificationService.shared.updateDockBadge(unreadCount: controller.inboxVM.unreadTotalCount)
                             await controller.startIdleWatchersIfEnabled()
                             controller.startBackgroundBackfillLoop(forceRestart: true)
+                            controller.scheduleICloudBackupIfEnabled()
                         },
                         onLoadDemoData: {
                             Task {
@@ -1136,13 +1349,13 @@ struct RootContentView: View {
         controller.showAddAccountModal = false
 
         controller.updater.state = .available(AppcastManifest(
-            version: "2.0.1",
-            build: 15,
-            releaseDate: "2026-12-30T12:00:00Z",
-            notesMarkdown: "- 支持邮件稍后提醒（Snooze）与定时自动回流收件箱\n- 新增正文内 ⌘F 查找、主题外观切换与列表密度选择，并原生适配 macOS Liquid Glass 浮层",
-            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v2.0.1/AetherMail-2.0.1-arm64.zip",
+            version: "2.1.1",
+            build: 16,
+            releaseDate: "2026-12-31T12:00:00Z",
+            notesMarkdown: "- 新增 iCloud 端到端加密配置同步（AES-256-GCM），支持卸载重装自动解密恢复全部邮箱、规则与偏好\n- 支持恢复密钥（AMVK-…）、可选自定义同步口令以及离线加密备份文件导出与导入",
+            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v2.1.1/AetherMail-2.1.1-arm64.zip",
             sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-            sizeBytes: 17_500_000,
+            sizeBytes: 17_800_000,
             minMacos: "15.0"
         ))
         controller.updater.isPresented = true

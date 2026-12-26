@@ -9,6 +9,8 @@ struct AddAccountModalView: View {
     let keychainStore: any KeychainStoreProtocol
     let avatarService: AccountAvatarService?
     let existingAccounts: [AccountConfig]
+    let iCloudSync: ICloudConfigSyncService?
+    let onRestoreFromICloud: ((String?) async -> String?)?
     let onAccountAdded: () async -> Void
     let onLoadDemoData: (() -> Void)?
 
@@ -52,6 +54,9 @@ struct AddAccountModalView: View {
     @State private var errorHint: String?
     @State private var activeOAuthServer: OAuthLoopbackServer?
     @State private var connectTask: Task<Void, Never>?
+    @State private var restoreSecretInput = ""
+    @State private var isRestoringICloud = false
+    @State private var restoreErrorMessage: String?
 
     private let quickProviders: [(ProviderKind, String, String)] = [
         (.gmail, "Gmail", "应用密码 / OAuth2"),
@@ -68,6 +73,8 @@ struct AddAccountModalView: View {
         keychainStore: any KeychainStoreProtocol,
         avatarService: AccountAvatarService? = nil,
         existingAccounts: [AccountConfig] = [],
+        iCloudSync: ICloudConfigSyncService? = nil,
+        onRestoreFromICloud: ((String?) async -> String?)? = nil,
         onAccountAdded: @escaping () async -> Void,
         onLoadDemoData: (() -> Void)? = nil
     ) {
@@ -76,6 +83,8 @@ struct AddAccountModalView: View {
         self.keychainStore = keychainStore
         self.avatarService = avatarService
         self.existingAccounts = existingAccounts
+        self.iCloudSync = iCloudSync
+        self.onRestoreFromICloud = onRestoreFromICloud
         self.onAccountAdded = onAccountAdded
         self.onLoadDemoData = onLoadDemoData
     }
@@ -168,6 +177,78 @@ struct AddAccountModalView: View {
             : nil
 
         return VStack(alignment: .leading, spacing: 16) {
+            if let sync = iCloudSync, let summary = sync.remoteVaultSummary, let onRestoreFromICloud {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "icloud.and.arrow.down.fill")
+                            .foregroundStyle(Color.accentColor)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("检测到 iCloud 加密配置备份")
+                                .font(.callout.weight(.semibold))
+                            Text("来自 \(summary.deviceName) · \(summary.accountCount) 个账号、\(summary.ruleCount) 条规则（\(summary.updatedAt.formatted(date: .abbreviated, time: .shortened))）")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if sync.canAutoDecrypt {
+                            Button(isRestoringICloud ? "恢复中…" : "一键自动恢复") {
+                                isRestoringICloud = true
+                                restoreErrorMessage = nil
+                                Task {
+                                    let err = await onRestoreFromICloud(nil)
+                                    isRestoringICloud = false
+                                    if let err {
+                                        restoreErrorMessage = err
+                                    } else {
+                                        isPresented = false
+                                    }
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(isRestoringICloud)
+                        }
+                    }
+
+                    if !sync.canAutoDecrypt {
+                        HStack(spacing: 8) {
+                            SecureField("输入同步口令或恢复密钥 (AMVK-…)", text: $restoreSecretInput)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption)
+                            Button(isRestoringICloud ? "解密中…" : "解密恢复") {
+                                isRestoringICloud = true
+                                restoreErrorMessage = nil
+                                let secret = restoreSecretInput
+                                Task {
+                                    let err = await onRestoreFromICloud(secret)
+                                    isRestoringICloud = false
+                                    if let err {
+                                        restoreErrorMessage = err
+                                    } else {
+                                        isPresented = false
+                                    }
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(isRestoringICloud || restoreSecretInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+
+                    if let err = restoreErrorMessage {
+                        Text(err)
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                }
+                .padding(12)
+                .background(AetherPalette.activeSurface, in: RoundedRectangle(cornerRadius: AetherRadius.md, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: AetherRadius.md, style: .continuous)
+                        .stroke(AetherPalette.activeBorder, lineWidth: 0.75)
+                )
+            }
+
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                     Image(systemName: "envelope")
