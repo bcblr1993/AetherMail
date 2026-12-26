@@ -494,11 +494,40 @@ struct SettingsView: View {
                         Text("\(stats.messageCount) 封")
                             .font(.callout.monospacedDigit())
                     }
-                    LabeledContent("本地归档体积") {
-                        let totalBytes = Int64(stats.physicalBlobBytes + stats.sqliteBytes)
-                        Text(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))
+                    LabeledContent("数据库 / 归档体积") {
+                        let dbStr = ByteCountFormatter.string(fromByteCount: Int64(stats.sqliteBytes), countStyle: .file)
+                        let blobStr = ByteCountFormatter.string(fromByteCount: Int64(stats.physicalBlobBytes), countStyle: .file)
+                        Text("\(dbStr) + \(blobStr)")
                             .font(.callout.monospacedDigit())
                     }
+                }
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("压缩存储并刷新智能提取")
+                            .font(.callout)
+                        if let summary = controller.lastCompactSummary {
+                            Text(summary)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("回收 SQLite 空闲空间并清理历史误报账单")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    Spacer()
+                    Button {
+                        Task { await controller.compactStorageAndRefresh(reextractSmartData: true) }
+                    } label: {
+                        if controller.isCompactingStorage {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("立即优化")
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(controller.isCompactingStorage)
                 }
 
                 HStack {
@@ -522,6 +551,19 @@ struct SettingsView: View {
                     }
                 }
             }
+
+            Section("运行诊断（不含邮件正文与密码）") {
+                HStack {
+                    Text("已记录 \(DiagnosticLogBuffer.shared.snapshot().count) 条脱敏运行日志")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("导出诊断报告…") {
+                        exportDiagnostics()
+                    }
+                    .controlSize(.small)
+                }
+            }
         }
         .formStyle(.grouped)
     }
@@ -535,6 +577,22 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    private func exportDiagnostics() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "AetherMail-Diagnostics-v\(controller.updater.currentVersion).txt"
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let dest = panel.url {
+            let report = AppLogger.exportDiagnosticsReport(
+                appVersion: controller.updater.currentVersion,
+                buildNumber: "\(controller.updater.currentBuild)",
+                accountCount: controller.inboxVM.accounts.count,
+                storageStats: controller.inboxVM.storageStats,
+                lastSyncSummary: controller.syncScheduler.lastSyncSummary
+            )
+            try? report.write(to: dest, atomically: true, encoding: .utf8)
+        }
     }
 
     private var syncRuntimeStatusLabel: String {

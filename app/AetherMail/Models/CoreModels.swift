@@ -814,6 +814,40 @@ public struct BackfillHistoryResult: Codable, Equatable, Sendable {
     }
 }
 
+public struct CompactStorageResult: Codable, Equatable, Sendable {
+    public let sqliteBytesBefore: UInt64
+    public let sqliteBytesAfter: UInt64
+    public let reclaimedBytes: UInt64
+    public let prunedBlobs: UInt64
+    public let reextractedMessages: UInt64
+    public let purgedExtractions: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case sqliteBytesBefore = "sqlite_bytes_before"
+        case sqliteBytesAfter = "sqlite_bytes_after"
+        case reclaimedBytes = "reclaimed_bytes"
+        case prunedBlobs = "pruned_blobs"
+        case reextractedMessages = "reextracted_messages"
+        case purgedExtractions = "purged_extractions"
+    }
+
+    public init(
+        sqliteBytesBefore: UInt64 = 0,
+        sqliteBytesAfter: UInt64 = 0,
+        reclaimedBytes: UInt64 = 0,
+        prunedBlobs: UInt64 = 0,
+        reextractedMessages: UInt64 = 0,
+        purgedExtractions: UInt64 = 0
+    ) {
+        self.sqliteBytesBefore = sqliteBytesBefore
+        self.sqliteBytesAfter = sqliteBytesAfter
+        self.reclaimedBytes = reclaimedBytes
+        self.prunedBlobs = prunedBlobs
+        self.reextractedMessages = reextractedMessages
+        self.purgedExtractions = purgedExtractions
+    }
+}
+
 // MARK: - Extractions
 
 public enum ExtractionKind: String, Codable, Equatable, Hashable, Sendable {

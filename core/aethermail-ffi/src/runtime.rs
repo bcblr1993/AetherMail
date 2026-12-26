@@ -9,10 +9,10 @@ use aethermail_storage::StorageManager;
 use aethermail_sync::{FetchedMessage, MailSyncCoordinator, RetryPolicy, SyncOptions};
 use aethermail_types::{
     AccountConfig, AttachmentBytesResult, AttachmentMeta, AuthKind, AutoProcessor,
-    BackfillHistoryResult, CoreConfig, CoreError, CoreEvent, CoreResult, CredentialPayload,
-    ExtractionKind, FlushMutationsResult, Folder, FolderRole, MailStorage, MessageCategory,
-    MessageDetail, MessageMutation, MessageSummary, PingResult, ProviderKind, RpcCommand,
-    RpcRequest, RpcResponse, RuleAction, RuleDefinition, SearchEngine, SyncPhase,
+    BackfillHistoryResult, CompactStorageResult, CoreConfig, CoreError, CoreEvent, CoreResult,
+    CredentialPayload, ExtractionKind, FlushMutationsResult, Folder, FolderRole, MailStorage,
+    MessageCategory, MessageDetail, MessageMutation, MessageSummary, PingResult, ProviderKind,
+    RpcCommand, RpcRequest, RpcResponse, RuleAction, RuleDefinition, SearchEngine, SyncPhase,
 };
 use base64::Engine as _;
 use chrono::{Duration as ChronoDuration, Utc};
@@ -83,6 +83,14 @@ impl CoreRuntime {
             let bg = Arc::clone(&inner);
             tokio_rt.spawn_blocking(move || {
                 let _ = bg.reindex_account_scope(None);
+            });
+        }
+
+        // Automatically reclaim large SQLite freelists (> 32 MB, e.g. after V3 HTML dedup) in background.
+        if inner.storage.freelist_bytes().unwrap_or(0) >= 32 * 1024 * 1024 {
+            let bg = Arc::clone(&inner);
+            tokio_rt.spawn_blocking(move || {
+                let _ = bg.storage.compact_database();
             });
         }
 
@@ -500,6 +508,12 @@ impl CoreRuntime {
                 to_json_value(result)
             }
             RpcCommand::GetStorageStats => to_json_value(self.inner.storage.stats()?),
+            RpcCommand::CompactStorage {
+                reextract_smart_data,
+            } => {
+                let result = self.inner.compact_storage(reextract_smart_data)?;
+                to_json_value(result)
+            }
         }
     }
 }
@@ -512,6 +526,70 @@ impl CoreRuntimeInner {
                 "search index is disabled in CoreConfig (data_dir={})",
                 self.config.data_dir
             ))
+        })
+    }
+
+    fn compact_storage(&self, reextract_smart_data: bool) -> CoreResult<CompactStorageResult> {
+        let mut reextracted_messages: u64 = 0;
+        let mut purged_extractions: u64 = 0;
+
+        if reextract_smart_data {
+            let mut cursor = None;
+            loop {
+                let page = self.storage.list_messages(&aethermail_types::ListMessagesQuery {
+                    cursor,
+                    limit: 250,
+                    ..Default::default()
+                })?;
+                if page.items.is_empty() {
+                    break;
+                }
+                for item in &page.items {
+                    if let Ok(detail) = self.storage.get_message(&item.id) {
+                        reextracted_messages += 1;
+                        if let Some(ext) = self.auto.extract(&detail) {
+                            let new_cat = match ext.kind {
+                                ExtractionKind::Otp => MessageCategory::Otp,
+                                ExtractionKind::Bill => MessageCategory::Bill,
+                                ExtractionKind::Logistics => MessageCategory::Logistics,
+                            };
+                            let _ = self.storage.upsert_extraction(&ext);
+                            if detail.summary.category != new_cat {
+                                let _ = self.storage.update_message_category(&item.id, new_cat);
+                            }
+                        } else {
+                            if self.storage.delete_extraction_for_message(&item.id).unwrap_or(false) {
+                                purged_extractions += 1;
+                            }
+                            if matches!(
+                                detail.summary.category,
+                                MessageCategory::Otp | MessageCategory::Bill | MessageCategory::Logistics
+                            ) {
+                                let _ = self
+                                    .storage
+                                    .update_message_category(&item.id, MessageCategory::Normal);
+                            }
+                        }
+                    }
+                }
+                match page.next_cursor {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+        }
+
+        let (sqlite_bytes_before, sqlite_bytes_after, pruned_blobs) =
+            self.storage.compact_database()?;
+        let reclaimed_bytes = sqlite_bytes_before.saturating_sub(sqlite_bytes_after);
+
+        Ok(CompactStorageResult {
+            sqlite_bytes_before,
+            sqlite_bytes_after,
+            reclaimed_bytes,
+            pruned_blobs,
+            reextracted_messages,
+            purged_extractions,
         })
     }
 

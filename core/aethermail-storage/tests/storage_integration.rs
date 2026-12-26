@@ -1004,3 +1004,37 @@ fn st09_v4_migration_backfills_thread_ids_by_normalized_subject() {
     let thread_msgs = migrated.list_thread_messages(&tid).expect("list thread");
     assert_eq!(thread_msgs.len(), 3);
 }
+
+#[test]
+fn st10_compact_database_reclaims_freelist_bytes_on_disk() {
+    let dir = TestDir::new("st10-compact");
+    let storage = StorageManager::open(dir.path()).expect("open");
+    let acc = make_account("acc-cmp", "cmp@example.com", ProviderKind::Gmail);
+    let fld = make_folder("acc-cmp::INBOX", "acc-cmp", "INBOX", FolderRole::Inbox);
+    storage.upsert_account(&acc).expect("acc");
+    storage.upsert_folder(&fld).expect("fld");
+
+    let huge_body = "<p>AetherMail storage compaction test payload</p>".repeat(500);
+    let now = Utc::now();
+    let mut batch = Vec::new();
+    let mut ids = Vec::new();
+    for i in 0..40 {
+        let id = format!("cmp-msg-{i}");
+        let mut m = make_message(&id, "acc-cmp", "acc-cmp::INBOX", now + Duration::seconds(i));
+        m.html_body = None;
+        m.sanitized_html_body = Some(huge_body.clone());
+        ids.push(id);
+        batch.push(m);
+    }
+    storage.upsert_messages_batch(&batch).expect("seed");
+    storage
+        .mutate_messages(&ids[..35], &MessageMutation::Delete { permanent: true })
+        .expect("delete 35 large messages");
+
+    let freelist_before = storage.freelist_bytes().expect("freelist before");
+    assert!(freelist_before > 100_000, "expected substantial freelist before VACUUM, got {freelist_before}");
+
+    let (before_bytes, after_bytes, _pruned) = storage.compact_database().expect("compact_database");
+    assert!(after_bytes < before_bytes, "expected SQLite file to shrink ({before_bytes} -> {after_bytes})");
+    assert_eq!(storage.freelist_bytes().expect("freelist after"), 0);
+}

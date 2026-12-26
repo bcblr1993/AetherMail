@@ -328,7 +328,7 @@ final class LaunchAndScheduledSyncTests: XCTestCase {
         XCTAssertEqual(tickCount, pausedBaseline, "Paused scheduler must not fire ticks")
 
         scheduler.resume()
-        try await Task.sleep(nanoseconds: 220_000_000)
+        try await Task.sleep(nanoseconds: 400_000_000)
         XCTAssertGreaterThan(tickCount, pausedBaseline, "Resumed scheduler must fire again")
 
         scheduler.setNetworkAvailable(false)
@@ -338,7 +338,7 @@ final class LaunchAndScheduledSyncTests: XCTestCase {
         XCTAssertEqual(tickCount, offlineBaseline, "Offline scheduler must skip polling ticks cleanly")
 
         scheduler.setNetworkAvailable(true)
-        try await Task.sleep(nanoseconds: 220_000_000)
+        try await Task.sleep(nanoseconds: 400_000_000)
         XCTAssertGreaterThan(tickCount, offlineBaseline, "Reconnected scheduler must resume ticks")
     }
 

@@ -986,6 +986,77 @@ impl StorageManager {
     pub fn prune_blobs(&self) -> CoreResult<u64> {
         self.with_writer(|conn| blobs::prune_blobs(conn, &self.inner.blobs_dir))
     }
+
+    /// Returns the number of reclaimable freelist bytes inside the SQLite database file.
+    pub fn freelist_bytes(&self) -> CoreResult<u64> {
+        self.with_reader(|conn| {
+            let page_size: i64 = conn
+                .query_row("PRAGMA page_size;", [], |r| r.get(0))
+                .map_err(map_sqlite_err)?;
+            let freelist: i64 = conn
+                .query_row("PRAGMA freelist_count;", [], |r| r.get(0))
+                .map_err(map_sqlite_err)?;
+            Ok((page_size.max(0) as u64).saturating_mul(freelist.max(0) as u64))
+        })
+    }
+
+    /// Reclaims SQLite freelist space via `VACUUM` + WAL truncate checkpoint and prunes unreferenced blobs.
+    /// Returns `(sqlite_total_bytes_before, sqlite_total_bytes_after, pruned_blobs)` including WAL size.
+    pub fn compact_database(&self) -> CoreResult<(u64, u64, u64)> {
+        let wal_path = self.inner.data_dir.join("aethermail.db-wal");
+        let total_sqlite_size = || -> u64 {
+            let db_len = fs::metadata(&self.inner.db_path).map(|m| m.len()).unwrap_or(0);
+            let wal_len = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+            db_len.saturating_add(wal_len)
+        };
+        let before = total_sqlite_size();
+
+        // Drain cached reader connections so VACUUM acquires an exclusive write lock cleanly.
+        if let Ok(mut pool) = self.inner.readers.lock() {
+            pool.clear();
+        }
+
+        let pruned_blobs = self.with_writer(|conn| {
+            let pruned = blobs::prune_blobs(conn, &self.inner.blobs_dir)?;
+            conn.execute_batch(
+                "PRAGMA wal_checkpoint(TRUNCATE);
+                 VACUUM;
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .map_err(map_sqlite_err)?;
+            Ok(pruned)
+        })?;
+
+        let after = total_sqlite_size();
+        Ok((before, after, pruned_blobs))
+    }
+
+    /// Deletes any stored extraction for `message_id`. Returns true if a row was removed.
+    pub fn delete_extraction_for_message(&self, message_id: &str) -> CoreResult<bool> {
+        self.with_writer(|conn| {
+            let affected = conn
+                .execute("DELETE FROM extractions WHERE message_id = ?1", [message_id])
+                .map_err(map_sqlite_err)?;
+            Ok(affected > 0)
+        })
+    }
+
+    /// Updates a message's classification category.
+    pub fn update_message_category(
+        &self,
+        message_id: &str,
+        category: MessageCategory,
+    ) -> CoreResult<()> {
+        let cat_str = serialize_enum(&category)?;
+        self.with_writer(|conn| {
+            conn.execute(
+                "UPDATE messages SET category = ?2 WHERE id = ?1",
+                params![message_id, cat_str],
+            )
+            .map_err(map_sqlite_err)?;
+            Ok(())
+        })
+    }
 }
 
 fn apply_mutations_in_tx(

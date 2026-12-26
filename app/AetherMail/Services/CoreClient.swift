@@ -30,6 +30,7 @@ public enum RpcCommand: Equatable, Sendable {
     case stopIdleWatch(accountId: String)
     case backfillHistory(accountId: String, credentials: CredentialPayload, beforeUid: UInt32?, pageToken: String?, batchLimit: UInt32, historyDays: UInt32?)
     case getStorageStats
+    case compactStorage(reextractSmartData: Bool)
 }
 
 public struct RpcRequest: Equatable, Sendable {
@@ -80,6 +81,9 @@ private struct EncodedRpcRequest: Encodable {
     }
     private enum BackfillHistoryKeys: String, CodingKey {
         case accountId = "account_id", credentials, beforeUid = "before_uid", pageToken = "page_token", batchLimit = "batch_limit", historyDays = "history_days"
+    }
+    private enum CompactStorageKeys: String, CodingKey {
+        case reextractSmartData = "reextract_smart_data"
     }
 
     func encode(to encoder: Encoder) throws {
@@ -206,6 +210,10 @@ private struct EncodedRpcRequest: Encodable {
             try p.encodeIfPresent(historyDays, forKey: .historyDays)
         case .getStorageStats:
             try container.encode("get_storage_stats", forKey: .method)
+        case let .compactStorage(reextractSmartData):
+            try container.encode("compact_storage", forKey: .method)
+            var p = container.nestedContainer(keyedBy: CompactStorageKeys.self, forKey: .params)
+            try p.encode(reextractSmartData, forKey: .reextractSmartData)
         }
     }
 }
@@ -267,6 +275,7 @@ public protocol CoreClientProtocol: Sendable {
     func stopIdleWatch(accountId: String) async throws
     func backfillHistory(accountId: String, credentials: CredentialPayload, beforeUid: UInt32?, pageToken: String?, batchLimit: UInt32, historyDays: UInt32?) async throws -> BackfillHistoryResult
     func getStorageStats() async throws -> StorageStats
+    func compactStorage(reextractSmartData: Bool) async throws -> CompactStorageResult
     func pollEvents(maxEvents: UInt32) async throws -> [CoreEvent]
     func eventStream(pollIntervalNanoseconds: UInt64) -> AsyncStream<CoreEvent>
     func eventBatchStream(pollIntervalNanoseconds: UInt64) -> AsyncStream<[CoreEvent]>
@@ -302,6 +311,10 @@ public extension CoreClientProtocol {
 
     func backfillHistory(accountId: String, credentials: CredentialPayload, beforeUid: UInt32?, pageToken: String?, batchLimit: UInt32, historyDays: UInt32?) async throws -> BackfillHistoryResult {
         BackfillHistoryResult(fetchedCount: 0, oldestUid: nil, nextPageToken: nil, hasMore: false, totalRemoteHint: nil)
+    }
+
+    func compactStorage(reextractSmartData: Bool) async throws -> CompactStorageResult {
+        CompactStorageResult()
     }
 }
 
@@ -417,7 +430,8 @@ public final class AetherCoreClient: CoreClientProtocol, Sendable {
              .sendMessage,
              .startIdleWatch,
              .stopIdleWatch,
-             .runRuleBackfill:
+             .runRuleBackfill,
+             .compactStorage:
             return backgroundSyncQueue
         case .ping,
              .listAccounts,
@@ -614,6 +628,10 @@ public final class AetherCoreClient: CoreClientProtocol, Sendable {
 
     public func getStorageStats() async throws -> StorageStats {
         try await invoke(.getStorageStats, as: StorageStats.self)
+    }
+
+    public func compactStorage(reextractSmartData: Bool) async throws -> CompactStorageResult {
+        try await invoke(.compactStorage(reextractSmartData: reextractSmartData), as: CompactStorageResult.self)
     }
 
     public func pollEvents(maxEvents: UInt32) async throws -> [CoreEvent] {

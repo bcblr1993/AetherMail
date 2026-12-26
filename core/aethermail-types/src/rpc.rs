@@ -136,6 +136,10 @@ pub enum RpcCommand {
         history_days: Option<u32>,
     },
     GetStorageStats,
+    CompactStorage {
+        #[serde(default)]
+        reextract_smart_data: bool,
+    },
 }
 
 /// Top-level JSON request envelope passed to `aether_invoke`.
@@ -232,4 +236,15 @@ pub struct BackfillHistoryResult {
     pub next_page_token: Option<String>,
     pub has_more: bool,
     pub total_remote_hint: Option<u32>,
+}
+
+/// Response returned by `RpcCommand::CompactStorage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactStorageResult {
+    pub sqlite_bytes_before: u64,
+    pub sqlite_bytes_after: u64,
+    pub reclaimed_bytes: u64,
+    pub pruned_blobs: u64,
+    pub reextracted_messages: u64,
+    pub purged_extractions: u64,
 }

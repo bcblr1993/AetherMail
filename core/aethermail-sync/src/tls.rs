@@ -480,6 +480,12 @@ pub async fn connect_transport(
             .map_err(|e| CoreError::Sync(format!("TCP connect {host}:{port} failed: {e}")))?
     };
 
+    let _ = tcp.set_nodelay(true);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(15));
+    let _ = socket2::SockRef::from(&tcp).set_tcp_keepalive(&keepalive);
+
     match tls_mode {
         TlsMode::ImplicitTls => upgrade_tls(tcp, host).await,
         TlsMode::StartTls | TlsMode::Plaintext => Ok(TransportStream::Plain(tcp)),

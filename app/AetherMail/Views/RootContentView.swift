@@ -34,6 +34,8 @@ public final class AppController {
     public var composeVM: ComposeViewModel
     public var showAddAccountModal: Bool = false
     public var showShortcutsModal: Bool = false
+    public var isCompactingStorage: Bool = false
+    public var lastCompactSummary: String?
     public var readingZoomScale: Double = ReadingAndComposePreferences.shared.readingZoomScale {
         didSet {
             let clamped = ReadingAndComposePreferences.clampZoom(readingZoomScale)
@@ -52,6 +54,7 @@ public final class AppController {
     private var eventLoopTask: Task<Void, Never>?
     private var backfillTask: Task<Void, Never>?
     private var pathMonitor: NWPathMonitor?
+    private var sleepObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
     private var wakeReconnectTask: Task<Void, Never>?
     private var hasCompletedInitialSync = false
@@ -128,10 +131,10 @@ public final class AppController {
             }
         }
 
-        AppLogger.lifecycle.info("AppController bootstrap started (demo=\(self.isDemoMode, privacy: .public))")
+        AppLogger.record(category: "lifecycle", "Bootstrap started (demo=\(isDemoMode))")
         await inboxVM.loadInitial(preservingError: inboxVM.errorMessage != nil)
         await rulesVM.loadRules()
-        AppLogger.lifecycle.info("Initial load completed: accounts=\(self.inboxVM.accounts.count, privacy: .public) messages=\(self.inboxVM.messages.count, privacy: .public)")
+        AppLogger.record(category: "lifecycle", "Initial load: accounts=\(inboxVM.accounts.count), messages=\(inboxVM.messages.count)")
         hasCompletedInitialSync = !inboxVM.messages.isEmpty
         NotificationService.shared.updateDockBadge(unreadCount: inboxVM.unreadTotalCount)
         startEventLoop()
@@ -263,8 +266,46 @@ public final class AppController {
         }
     }
 
+    public func compactStorageAndRefresh(reextractSmartData: Bool = true) async {
+        guard !isCompactingStorage else { return }
+        isCompactingStorage = true
+        defer { isCompactingStorage = false }
+        AppLogger.record(category: "sync", "Starting storage compaction (reextract=\(reextractSmartData))")
+        do {
+            let res = try await coreClient.compactStorage(reextractSmartData: reextractSmartData)
+            await inboxVM.loadInitial(preservingError: true)
+            let savedStr = ByteCountFormatter.string(fromByteCount: Int64(res.reclaimedBytes), countStyle: .file)
+            let summary: String
+            if reextractSmartData && res.purgedExtractions > 0 {
+                summary = "已回收 \(savedStr)，清理 \(res.purgedExtractions) 条误提取记录"
+            } else {
+                summary = "已完成存储压缩，回收 \(savedStr)"
+            }
+            lastCompactSummary = summary
+            inboxVM.toastMessage = summary
+            AppLogger.record(category: "sync", "Compaction finished: reclaimed=\(res.reclaimedBytes)B purged=\(res.purgedExtractions)")
+        } catch {
+            let msg = FriendlyErrorTranslator.translate(error).summary
+            inboxVM.errorMessage = "存储优化失败：\(msg)"
+            AppLogger.record(category: "sync", level: "ERROR", "Compaction failed: \(error.localizedDescription)")
+        }
+    }
+
     private func installWakeAndNetworkMonitors() {
         guard !CommandLine.arguments.contains("--capture-ui") else { return }
+        if sleepObserver == nil {
+            sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.willSleepNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    AppLogger.record(category: "sync", "System entering sleep: stopping IMAP IDLE watchers")
+                    await self.stopAllIdleWatchers()
+                }
+            }
+        }
         if wakeObserver == nil {
             wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
                 forName: NSWorkspace.didWakeNotification,
@@ -272,6 +313,7 @@ public final class AppController {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
+                    AppLogger.record(category: "sync", "System woke from sleep: scheduling reconnect sync")
                     self?.scheduleReconnectSync()
                 }
             }
@@ -1049,11 +1091,11 @@ struct RootContentView: View {
         controller.showAddAccountModal = false
 
         controller.updater.state = .available(AppcastManifest(
-            version: "1.8.1",
-            build: 13,
-            releaseDate: "2026-12-28T12:00:00Z",
-            notesMarkdown: "- IMAP 会话线程聚合与历史回填，阅读页支持同会话一键切换\n- 支持阅读文字缩放（⌘+/⌘-/⌘0）、暗色下原色查看、邮件导出、自动签名与密送 Bcc",
-            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v1.8.1/AetherMail-1.8.1-arm64.zip",
+            version: "1.9.1",
+            build: 14,
+            releaseDate: "2026-12-29T12:00:00Z",
+            notesMarkdown: "- 支持 SQLite 一键压缩与自动回收空闲页（VACUUM）及历史智能分类重跑\n- 开启系统级 TCP SO_KEEPALIVE 与休眠前主动释放 IDLE 套接字，新增设置页隐私诊断日志导出",
+            downloadUrl: "https://github.com/bcblr1993/AetherMail/releases/download/v1.9.1/AetherMail-1.9.1-arm64.zip",
             sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             sizeBytes: 17_400_000,
             minMacos: "15.0"

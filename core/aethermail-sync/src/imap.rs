@@ -571,7 +571,7 @@ async fn login_and_handshake(
     if needs_imap_id {
         let _ = session
             .command(
-                "ID (\"name\" \"AetherMail\" \"version\" \"1.6.0\" \"vendor\" \"AetherMail\" \"support-email\" \"support@aethermail.local\")",
+                "ID (\"name\" \"AetherMail\" \"version\" \"1.9.0\" \"vendor\" \"AetherMail\" \"support-email\" \"support@aethermail.local\")",
             )
             .await?;
     }
@@ -1102,7 +1102,7 @@ pub async fn watch_imap_idle(
     event_tx: mpsc::UnboundedSender<CoreEvent>,
     shutdown: watch::Receiver<bool>,
 ) -> CoreResult<()> {
-    watch_imap_idle_with_keepalive(account, credentials, folder, event_tx, shutdown, 240).await
+    watch_imap_idle_with_keepalive(account, credentials, folder, event_tx, shutdown, 120).await
 }
 
 pub async fn watch_imap_idle_with_keepalive(
